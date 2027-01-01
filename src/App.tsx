@@ -18,6 +18,7 @@ import {
   type AspectRatioOption,
   type CameraErrorState,
   type CameraMode,
+  type DiagnosticsSnapshot,
   type EditorAdjustments,
   type FlashMode,
   type FogPreset,
@@ -33,9 +34,11 @@ import {
   detectSystemCapabilities,
   listAvailableLenses,
   mapCameraError,
+  mapTouchToSensorCoords,
   pickBestLens,
 } from './engine/cameraEngine';
-import { analyzeSceneImageData, emptyMetrics } from './engine/sceneAnalyzer';
+import { analyzeSceneImageData, emptyMetrics, SceneTemporalTracker } from './engine/sceneAnalyzer';
+import { EisEngine } from './engine/eisEngine';
 import { getModeDehazeDefaults } from './engine/dehazeEngine';
 import { processingQueue } from './engine/processingQueue';
 import { createThumbnailFromBlob, formatToMime } from './engine/exportUtils';
@@ -56,6 +59,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { GalleryView } from './components/GalleryView';
 import { PhotoEditor } from './components/PhotoEditor';
 import { ExportModal } from './components/ExportModal';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 
 const MODES: CameraMode[] = [
   'auto',
@@ -65,6 +69,7 @@ const MODES: CameraMode[] = [
   'sunrise',
   'night',
   'portrait',
+  'cinematic',
   'ultrahd',
   'pro',
   'fast',
@@ -76,7 +81,7 @@ const FOG_PRESET_VALUES: Record<Exclude<FogPreset, 'custom'>, number> = {
   light: 42,
   medium: 58,
   heavy: 74,
-  extreme: 90,
+  extreme: 92,
 };
 
 const RATIOS: AspectRatioOption[] = ['original', '4:3', '3:2', '16:9', '9:16', '1:1'];
@@ -85,6 +90,11 @@ interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
+
+type VideoWithRvfc = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: (now: number, meta: { presentedFrames?: number }) => void) => number;
+  cancelVideoFrameCallback?: (id: number) => void;
+};
 
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -96,6 +106,7 @@ export default function App() {
   const [activeLensId, setActiveLensId] = useState<string | undefined>(undefined);
   const [capabilities, setCapabilities] = useState<HardwareCapabilities>(() => ({
     facingModes: [],
+    deviceLabel: '',
     focusModes: [],
     exposureModes: [],
     whiteBalanceModes: [],
@@ -104,6 +115,7 @@ export default function App() {
     imageCaptureSupported: false,
     maxStreamWidth: 0,
     maxStreamHeight: 0,
+    activeFps: 0,
     ...detectSystemCapabilities(),
   }));
   const [manual, setManual] = useState<ManualCameraState>({
@@ -138,15 +150,49 @@ export default function App() {
   // Gallery & capture queue state
   const [photos, setPhotos] = useState<PhotoRecord[]>([]);
   const [processingCount, setProcessingCount] = useState(0);
+  const [isCapturing, setIsCapturing] = useState(false);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
+  const [focusRing, setFocusRing] = useState<{
+    x: number;
+    y: number;
+    key: number;
+    supported: boolean;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot>({
+    deviceLabel: '',
+    previewWidth: 0,
+    previewHeight: 0,
+    lastCaptureWidth: 0,
+    lastCaptureHeight: 0,
+    lastCaptureMethod: '—',
+    measuredFps: 0,
+    frameProcessMs: 0,
+    droppedFrames: 0,
+    zoomValue: 1,
+    zoomIsHardware: false,
+    focusMode: 'auto',
+    eisStatus: 'off',
+    eisConfidence: 0,
+    eisCropScale: 1,
+    fogLabel: 'clear',
+    fogConfidence: 0,
+    shakeWarning: false,
+    motionSpeed: 0,
+    queueDepth: 0,
+    activePipeline: 'idle',
+    rvfcActive: false,
+    webglActive: false,
+  });
 
   const engineRef = useRef<CameraEngine | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewWrapRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<WebGL2FogRenderer | null>(null);
+  const eisRef = useRef<EisEngine | null>(null);
+  const temporalRef = useRef<SceneTemporalTracker>(new SceneTemporalTracker());
   const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevLumaRef = useRef<Uint8Array | null>(null);
   const nativeInputRef = useRef<HTMLInputElement | null>(null);
@@ -154,9 +200,21 @@ export default function App() {
   const pinchRef = useRef<{ dist: number; zoom: number } | null>(null);
   const swipeYRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const burstActiveRef = useRef(false);
+  const capturingRef = useRef(false);
+  const activeLensRef = useRef<string | undefined>(undefined);
+  const facingRef = useRef<'environment' | 'user'>(facing);
+  const lastCaptureMetaRef = useRef<{ w: number; h: number; method: string; pipe: string }>({
+    w: 0,
+    h: 0,
+    method: '—',
+    pipe: 'ready',
+  });
+  const recentFramesRef = useRef<Array<{ blob: Blob; w: number; h: number; sharpness: number; ts: number }>>([]);
+  const lastBufferCaptureRef = useRef(0);
 
-  // Keep refs of live values for smooth animation loop without re-subscribing
+  // Keep refs of live values for smooth frame loop without restarting camera or re-subscribing
   const liveStateRef = useRef({
     fogStrength: settings.fogStrength,
     mode,
@@ -168,11 +226,16 @@ export default function App() {
     compareOriginal,
     mirrorX: facing === 'user',
     batterySaver: settings.batterySaver,
+    stabilization: settings.stabilization,
+    zoom: manual.zoom,
+    diagnosticsVisible: settings.diagnosticsVisible,
+    antiBlurBuffer: settings.antiBlurBuffer,
     paused: false,
   });
 
-  // Sync live refs inside effect for smooth animation loop without render-time mutation
   useEffect(() => {
+    facingRef.current = facing;
+    activeLensRef.current = activeLensId;
     liveStateRef.current.fogStrength = settings.fogStrength;
     liveStateRef.current.mode = mode;
     liveStateRef.current.exposureEV = capabilities.exposureCompensation ? 0 : manual.exposureCompensation * 0.3;
@@ -182,6 +245,10 @@ export default function App() {
     liveStateRef.current.compareOriginal = compareOriginal;
     liveStateRef.current.mirrorX = facing === 'user';
     liveStateRef.current.batterySaver = settings.batterySaver;
+    liveStateRef.current.stabilization = settings.stabilization;
+    liveStateRef.current.zoom = manual.zoom;
+    liveStateRef.current.diagnosticsVisible = settings.diagnosticsVisible;
+    liveStateRef.current.antiBlurBuffer = settings.antiBlurBuffer;
     liveStateRef.current.paused = galleryOpen || settingsOpen || editingPhoto !== null;
   }, [
     settings.fogStrength,
@@ -193,7 +260,12 @@ export default function App() {
     settings.clippingWarnings,
     compareOriginal,
     facing,
+    activeLensId,
     settings.batterySaver,
+    settings.stabilization,
+    manual.zoom,
+    settings.diagnosticsVisible,
+    settings.antiBlurBuffer,
     galleryOpen,
     settingsOpen,
     editingPhoto,
@@ -203,7 +275,8 @@ export default function App() {
 
   const showToast = useCallback((msg: string, ms = 2200) => {
     setToast(msg);
-    window.setTimeout(() => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
     }, ms);
   }, []);
@@ -238,16 +311,14 @@ export default function App() {
     };
   }, [latestThumbUrl]);
 
-  // Load gallery & register service worker + online/offline + PWA install prompt
+  // Initial load: gallery + online/offline + PWA install prompt + SW registration
   useEffect(() => {
     let active = true;
     void listPhotos()
       .then((rows) => {
         if (active) setPhotos(rows);
       })
-      .catch(() => {
-        // ignore initial IDB failure in restricted private browsing
-      });
+      .catch(() => {});
 
     const onOnline = () => setOffline(false);
     const onOffline = () => setOffline(true);
@@ -260,11 +331,8 @@ export default function App() {
     };
     window.addEventListener('beforeinstallprompt', onInstall);
 
-    // Register generated PWA service worker (production builds)
     if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {
-        // ignore SW registration failure in unsupported contexts
-      });
+      navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
     }
 
     return () => {
@@ -272,43 +340,75 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('beforeinstallprompt', onInstall);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      for (const f of recentFramesRef.current) {
+        void f;
+      }
+      recentFramesRef.current = [];
     };
   }, []);
 
-  // Initialize WebGL2 preview renderer once
+  // Initialize WebGL2 preview renderer and EIS engine once
   useEffect(() => {
     const c = canvasRef.current;
     if (!c) return;
     const renderer = new WebGL2FogRenderer(c);
     rendererRef.current = renderer;
+    const eis = new EisEngine();
+    eisRef.current = eis;
     const ready = renderer.isReady();
     const id = requestAnimationFrame(() => setWebglActive(ready));
     return () => {
       cancelAnimationFrame(id);
       renderer.dispose();
       rendererRef.current = null;
+      eis.dispose();
+      eisRef.current = null;
     };
   }, []);
 
-  // Start / restart camera stream
+  // Single-flight camera initialization (never duplicates streams!)
   const startCamera = useCallback(
     async (targetFacing: 'environment' | 'user', deviceId?: string) => {
       if (!engineRef.current) engineRef.current = new CameraEngine();
       setCameraError(null);
+      eisRef.current?.reset();
+      temporalRef.current.reset();
+      prevLumaRef.current = null;
+
       try {
         const res = await engineRef.current.open({
           facing: targetFacing,
           deviceId,
           resolutionPreset: settings.resolutionPreset,
+          callbacks: {
+            onEnded: () => {
+              setCameraReady(false);
+              setCameraError({
+                code: 'in-use',
+                title: 'Camera Stream Ended',
+                message: 'Camera was interrupted by another app or system event. Tap Retry.',
+                recoverable: true,
+              });
+            },
+            onMute: () => {
+              eisRef.current?.reset();
+            },
+            onUnmute: () => {
+              eisRef.current?.reset();
+              temporalRef.current.reset();
+            },
+          },
         });
         setCapabilities(res.capabilities);
         if (videoRef.current) {
-          videoRef.current.srcObject = res.stream;
+          if (videoRef.current.srcObject !== res.stream) {
+            videoRef.current.srcObject = res.stream;
+          }
           await videoRef.current.play().catch(() => {});
         }
         setCameraReady(true);
 
-        // Enumerate lenses once permission is granted so labels are populated
         const found = await listAvailableLenses();
         setLenses(found);
         if (!deviceId) {
@@ -318,7 +418,6 @@ export default function App() {
           setActiveLensId(deviceId);
         }
 
-        // Sync initial hardware zoom/EV if supported
         const s = res.settings as MediaTrackSettings & { zoom?: number; exposureCompensation?: number };
         setManual((prev) => ({
           ...prev,
@@ -326,6 +425,7 @@ export default function App() {
           exposureCompensation: typeof s.exposureCompensation === 'number' ? s.exposureCompensation : 0,
         }));
       } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
         setCameraReady(false);
         setCameraError(mapCameraError(err));
       }
@@ -333,30 +433,68 @@ export default function App() {
     [settings.resolutionPreset],
   );
 
+  // Camera lifecycle effect: ONLY restarts on facing or preview resolution change!
+  // Also handles visibilitychange, pagehide, pageshow, and orientationchange.
   useEffect(() => {
     const id = requestAnimationFrame(() => {
       void startCamera(facing);
     });
+
     const onVis = () => {
       if (document.hidden) {
         engineRef.current?.stop();
+        eisRef.current?.reset();
         setCameraReady(false);
       } else {
-        void startCamera(facing, activeLensId);
+        void startCamera(facingRef.current, activeLensRef.current);
       }
     };
+    const onPageHide = () => {
+      engineRef.current?.stop();
+      setCameraReady(false);
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && !document.hidden) {
+        void startCamera(facingRef.current, activeLensRef.current);
+      }
+    };
+    const onRotate = () => {
+      eisRef.current?.reset();
+      temporalRef.current.reset();
+    };
+
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('orientationchange', onRotate);
     return () => {
       cancelAnimationFrame(id);
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('orientationchange', onRotate);
       engineRef.current?.stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [facing, settings.resolutionPreset]);
 
-  // Real-time GPU preview loop + periodic mathematical scene analysis
+  // Reset EIS cleanly and push clamped zoom through single-slot queue (no camera restart!)
+  useEffect(() => {
+    eisRef.current?.reset();
+  }, [settings.stabilization, manual.zoom]);
+
+  useEffect(() => {
+    if (!cameraReady || !capabilities.zoom) return;
+    engineRef.current?.queueZoom(manual.zoom);
+  }, [cameraReady, capabilities.zoom, manual.zoom]);
+
+  // Single unified preview loop using requestVideoFrameCallback (fallback to rAF).
+  // Processes each new video frame ONLY ONCE, preventing duplicate GPU uploads and backlog.
   useEffect(() => {
     if (!cameraReady) return;
+    const video = videoRef.current as VideoWithRvfc | null;
+    if (!video) return;
+
     if (!analysisCanvasRef.current) {
       const c = document.createElement('canvas');
       c.width = 160;
@@ -364,23 +502,48 @@ export default function App() {
       analysisCanvasRef.current = c;
     }
 
+    let cancelled = false;
     let rafId = 0;
-    let lastRender = 0;
+    let rvfcId = 0;
     let lastAnalyze = 0;
+    let lastDiagUpdate = 0;
+    let lastPresentedFrames = -1;
+    let droppedFrames = 0;
+    let fpsFrames = 0;
+    let fpsWindowStart = performance.now();
+    let measuredFps = 0;
+    let lastFrameMs = 0;
+    let lastEis = eisRef.current?.getIdleState(liveStateRef.current.stabilization) ?? null;
+    let lastFogLabel: SceneMetrics['fogLevel'] = 'clear';
+    let lastFogConf = 0;
+    let lastShake = false;
 
-    const loop = (now: number) => {
-      rafId = requestAnimationFrame(loop);
+    const useRvfc = typeof video.requestVideoFrameCallback === 'function';
+
+    const processFrame = (now: number, presentedFrames?: number) => {
       const st = liveStateRef.current;
-      if (st.paused) return;
+      if (st.paused || video.readyState < 2 || video.videoWidth === 0) return;
 
-      const minInterval = st.batterySaver ? 50 : 16;
-      if (now - lastRender < minInterval) return;
-      lastRender = now;
+      if (typeof presentedFrames === 'number') {
+        if (lastPresentedFrames >= 0 && presentedFrames - lastPresentedFrames > 1) {
+          droppedFrames += presentedFrames - lastPresentedFrames - 1;
+        }
+        lastPresentedFrames = presentedFrames;
+      }
 
-      const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+      const tStart = performance.now();
 
-      // GPU shader preview
+      // 1. Real Classical CV Electronic Image Stabilization
+      const eisEngine = eisRef.current;
+      if (eisEngine) {
+        if (st.batterySaver && st.stabilization === 'strong') {
+          lastEis = eisEngine.processVideo(video, 'standard', now);
+        } else {
+          lastEis = eisEngine.processVideo(video, st.stabilization, now);
+        }
+      }
+
+      // 2. Real-time WebGL2 GPU Fog & EIS Shader Render
       const renderer = rendererRef.current;
       if (renderer?.isReady()) {
         renderer.render(video, {
@@ -393,30 +556,149 @@ export default function App() {
           clippingWarnings: st.clippingWarnings,
           compareOriginal: st.compareOriginal,
           mirrorX: st.mirrorX,
+          eisTx: lastEis?.active ? lastEis.tx : 0,
+          eisTy: lastEis?.active ? lastEis.ty : 0,
+          eisAngle: lastEis?.active ? lastEis.angle : 0,
+          eisScale: lastEis?.active ? lastEis.cropScale : 1,
         });
       }
 
-      // Throttled zero-AI mathematical scene analysis (~3-4 Hz)
-      if (now - lastAnalyze > 280) {
+      lastFrameMs = performance.now() - tStart;
+      fpsFrames++;
+      const fpsElapsed = now - fpsWindowStart;
+      if (fpsElapsed >= 800) {
+        measuredFps = (fpsFrames * 1000) / fpsElapsed;
+        fpsFrames = 0;
+        fpsWindowStart = now;
+      }
+
+      // 3. Throttled zero-AI mathematical scene analysis (~3 Hz with temporal smoothing & hysteresis)
+      if (now - lastAnalyze > 320) {
+        const dtMs = lastAnalyze > 0 ? now - lastAnalyze : 320;
         lastAnalyze = now;
-        const ac = analysisCanvasRef.current!;
-        const actx = ac.getContext('2d', { willReadFrequently: true });
-        if (actx) {
+        const ac = analysisCanvasRef.current;
+        const actx = ac?.getContext('2d', { willReadFrequently: true });
+        if (ac && actx) {
           actx.drawImage(video, 0, 0, ac.width, ac.height);
           const data = actx.getImageData(0, 0, ac.width, ac.height);
-          const { metrics: next, lumaSample } = analyzeSceneImageData(data, prevLumaRef.current);
+          const { metrics: raw, lumaSample } = analyzeSceneImageData(data, prevLumaRef.current, {
+            dtMs,
+            zoom: st.zoom,
+            eisSpeedPxPerSec: lastEis?.rawSpeedPxPerSec,
+            eisJitterPx: lastEis?.jitterMagnitude,
+            eisIsPanning: lastEis?.isPanning,
+            eisConfidence: lastEis?.confidence,
+          });
           prevLumaRef.current = lumaSample;
-          liveStateRef.current.airlight = next.atmosphericLight;
-          setMetrics(next);
+          const smoothed = temporalRef.current.update(raw);
+          lastFogLabel = smoothed.fogLevel;
+          lastFogConf = smoothed.fogConfidence;
+          lastShake = smoothed.shakeWarning;
+          liveStateRef.current.airlight = smoothed.atmosphericLight;
+          setMetrics(smoothed);
+
+          // Lightweight optional anti-blur recent-frame ring buffer (max 2 frames, throttled)
+          if (
+            st.antiBlurBuffer &&
+            !st.batterySaver &&
+            !capabilities.imageCaptureSupported &&
+            smoothed.sharpnessScore > 18 &&
+            now - lastBufferCaptureRef.current > 480
+          ) {
+            lastBufferCaptureRef.current = now;
+            const snapCanvas = document.createElement('canvas');
+            snapCanvas.width = video.videoWidth;
+            snapCanvas.height = video.videoHeight;
+            snapCanvas.getContext('2d')?.drawImage(video, 0, 0);
+            snapCanvas.toBlob(
+              (blob) => {
+                snapCanvas.width = 0;
+                snapCanvas.height = 0;
+                if (!blob) return;
+                const buf = recentFramesRef.current;
+                buf.push({
+                  blob,
+                  w: video.videoWidth,
+                  h: video.videoHeight,
+                  sharpness: smoothed.sharpnessScore,
+                  ts: now,
+                });
+                if (buf.length > 2) buf.shift();
+              },
+              'image/jpeg',
+              0.94,
+            );
+          }
         }
+      }
+
+      // 4. Optional Developer Diagnostics readout (updates ~2 Hz only when visible!)
+      if (st.diagnosticsVisible && now - lastDiagUpdate > 450) {
+        lastDiagUpdate = now;
+        const caps = engineRef.current?.getCapabilities();
+        setDiagnostics({
+          deviceLabel: caps?.deviceLabel || '',
+          previewWidth: video.videoWidth,
+          previewHeight: video.videoHeight,
+          lastCaptureWidth: lastCaptureMetaRef.current.w,
+          lastCaptureHeight: lastCaptureMetaRef.current.h,
+          lastCaptureMethod: lastCaptureMetaRef.current.method,
+          measuredFps,
+          frameProcessMs: lastFrameMs,
+          droppedFrames,
+          zoomValue: st.zoom,
+          zoomIsHardware: Boolean(caps?.zoom),
+          focusMode: engineRef.current?.getFocusMode() || 'auto',
+          eisStatus: lastEis?.status || 'off',
+          eisConfidence: lastEis?.confidence || 0,
+          eisCropScale: lastEis?.cropScale || 1,
+          fogLabel: lastFogLabel,
+          fogConfidence: lastFogConf,
+          shakeWarning: lastShake,
+          motionSpeed: lastEis?.rawSpeedPxPerSec || 0,
+          queueDepth: processingQueue.getQueueDepth(),
+          activePipeline: lastCaptureMetaRef.current.pipe,
+          rvfcActive: useRvfc,
+          webglActive: Boolean(renderer?.isReady()),
+        });
       }
     };
 
-    rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [cameraReady]);
+    if (useRvfc && video.requestVideoFrameCallback) {
+      const onFrame = (now: number, meta: { presentedFrames?: number }) => {
+        if (cancelled) return;
+        processFrame(now, meta.presentedFrames);
+        rvfcId = video.requestVideoFrameCallback!(onFrame);
+      };
+      rvfcId = video.requestVideoFrameCallback(onFrame);
+    } else {
+      let lastTime = -1;
+      const onRaf = (now: number) => {
+        if (cancelled) return;
+        rafId = requestAnimationFrame(onRaf);
+        const minStep = liveStateRef.current.batterySaver ? 50 : 16;
+        if (now - lastTime < minStep) return;
+        lastTime = now;
+        processFrame(now);
+      };
+      rafId = requestAnimationFrame(onRaf);
+    }
 
-  // Process any captured or imported blob(s) in the bounded background worker
+    return () => {
+      cancelled = true;
+      if (useRvfc && rvfcId && video.cancelVideoFrameCallback) {
+        video.cancelVideoFrameCallback(rvfcId);
+      }
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [cameraReady, capabilities.imageCaptureSupported]);
+
+  /**
+   * Reliable Capture Persistence:
+   *  1. Saves ORIGINAL blob immediately to IndexedDB before background enhancement.
+   *  2. Dispatches full-resolution enhancement to bounded Web Worker queue.
+   *  3. Updates stored record with enhanced result when finished (never loses originals!).
+   */
   const enqueueAndSave = useCallback(
     async (
       blobs: Blob[],
@@ -427,10 +709,6 @@ export default function App() {
       overrideStrength?: number,
     ) => {
       if (blobs.length === 0) return;
-      if (!processingQueue.canAcceptJob()) {
-        showToast('Processing queue full — wait a moment');
-        return;
-      }
 
       const id = `ml_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const originalBlob = blobs[0];
@@ -445,6 +723,67 @@ export default function App() {
       );
       const exportMime = formatToMime(settings.exportFormat, originalBlob.type || 'image/jpeg');
 
+      lastCaptureMetaRef.current = {
+        w: width,
+        h: height,
+        method: captureMethod,
+        pipe: settings.quality === 'original' ? 'Original' : 'Processing…',
+      };
+
+      // Step 1: Immediately persist Original photo so capture can NEVER be lost
+      let immediateSaved = false;
+      try {
+        const quickThumb = await createThumbnailFromBlob(originalBlob, 280);
+        const pendingRecord: PhotoRecord = {
+          id,
+          createdAt: Date.now(),
+          width,
+          height,
+          megapixels: (width * height) / 1e6,
+          originalSizeBytes: originalBlob.size,
+          enhancedSizeBytes: originalBlob.size,
+          mimeType: originalBlob.type || exportMime,
+          mode,
+          quality: settings.quality,
+          fogPreset: settings.fogPreset,
+          fogStrength: strength,
+          hdrLabel: isBracketedHdr ? 'Bracketed HDR' : settings.autoHdr ? 'Single-Frame DRC' : 'Off',
+          frameCount: blobs.length,
+          framesMerged: 1,
+          captureMethod,
+          processingMs: 0,
+          engineUsed: settings.quality === 'original' ? 'Original' : 'Saving…',
+          sceneFogScore: metrics.fogScore,
+          sceneFogLabel: metrics.fogLevel,
+          sceneSharpness: metrics.sharpnessScore,
+          isFavorite: false,
+          isDeleted: false,
+          deletedAt: null,
+          hasEnhanced: false,
+          processingState: settings.quality === 'original' ? 'ready' : 'pending',
+          originalBlob,
+          enhancedBlob: originalBlob,
+          thumbBlob: quickThumb,
+        };
+        await savePhoto(pendingRecord);
+        immediateSaved = true;
+        void refreshGallery();
+      } catch {
+        // continue attempt even if quick thumb fails
+      }
+
+      if (settings.quality === 'original') {
+        lastCaptureMetaRef.current.pipe = 'Original';
+        showToast(`${width}×${height} original saved`);
+        return;
+      }
+
+      if (!processingQueue.canAcceptJob()) {
+        showToast('Saved original (queue busy — retry in Edit)');
+        return;
+      }
+
+      // Step 2: Background Web Worker enhancement
       setProcessingCount((c) => c + 1);
       try {
         const res = await processingQueue.enqueue({
@@ -457,104 +796,76 @@ export default function App() {
           enableWebGpu: capabilities.webgpuSupported && settings.quality === 'ultra',
         });
 
-        const record: PhotoRecord = {
-          id,
-          createdAt: Date.now(),
+        lastCaptureMetaRef.current = {
+          w: res.width,
+          h: res.height,
+          method: captureMethod,
+          pipe: res.report.engineUsed,
+        };
+
+        await updatePhotoMeta(id, {
           width: res.width,
           height: res.height,
           megapixels: (res.width * res.height) / 1e6,
-          originalSizeBytes: originalBlob.size,
-          enhancedSizeBytes: res.enhancedBlob.size,
           mimeType: res.enhancedBlob.type || exportMime,
-          mode,
-          quality: settings.quality,
-          fogPreset: settings.fogPreset,
-          fogStrength: strength,
           hdrLabel: res.report.hdrLabel,
           frameCount: res.report.framesCaptured,
           framesMerged: res.report.framesMerged,
-          captureMethod,
           processingMs: res.report.processingMs,
           engineUsed: res.report.engineUsed,
           sceneFogScore: res.report.fogScoreBefore,
+          sceneFogLabel: res.report.fogLabelBefore,
           sceneSharpness: res.report.sharpnessScore,
-          isFavorite: false,
-          isDeleted: false,
-          deletedAt: null,
-          hasEnhanced: settings.quality !== 'original',
-          originalBlob,
+          hasEnhanced: res.report.engineUsed !== 'Original',
+          processingState: 'ready',
           enhancedBlob: res.enhancedBlob,
           thumbBlob: res.thumbBlob,
-        };
-        await savePhoto(record);
+        });
         await refreshGallery();
         showToast(
-          `${res.width}×${res.height} saved · ${res.report.engineUsed} (${res.report.processingMs} ms)`,
-          2600,
+          `${res.width}×${res.height} · ${res.report.engineUsed} (${res.report.processingMs} ms)`,
+          2400,
         );
       } catch {
-        // NEVER lose the original photo even if computational processing fails
-        try {
-          const thumb = await createThumbnailFromBlob(originalBlob, 320);
-          const fallback: PhotoRecord = {
-            id,
-            createdAt: Date.now(),
-            width,
-            height,
-            megapixels: (width * height) / 1e6,
-            originalSizeBytes: originalBlob.size,
-            enhancedSizeBytes: originalBlob.size,
-            mimeType: originalBlob.type || 'image/jpeg',
-            mode,
-            quality: 'original',
-            fogPreset: 'off',
-            fogStrength: 0,
-            hdrLabel: 'Off',
-            frameCount: 1,
-            framesMerged: 1,
-            captureMethod,
-            processingMs: 0,
+        if (immediateSaved) {
+          await updatePhotoMeta(id, {
             engineUsed: 'Original (fallback)',
-            sceneFogScore: 0,
-            sceneSharpness: 0,
-            isFavorite: false,
-            isDeleted: false,
-            deletedAt: null,
+            processingState: 'fallback',
             hasEnhanced: false,
-            originalBlob,
-            enhancedBlob: originalBlob,
-            thumbBlob: thumb,
-          };
-          await savePhoto(fallback);
+          });
           await refreshGallery();
           showToast('Saved original photo (enhancement skipped)');
-        } catch {
+        } else {
           showToast('Storage full — delete old photos to save');
         }
       } finally {
         setProcessingCount((c) => Math.max(0, c - 1));
       }
     },
-    [capabilities.webgpuSupported, mode, refreshGallery, settings, showToast],
+    [capabilities.webgpuSupported, metrics.fogLevel, metrics.fogScore, metrics.sharpnessScore, mode, refreshGallery, settings, showToast],
   );
 
-  // Trigger instant photo capture (with optional multi-frame / HDR bracketing)
+  // Instant shutter capture with mutex preventing duplicate triggers
   const performCapture = useCallback(
     async (forceBurst = false) => {
+      if (capturingRef.current) return;
       const engine = engineRef.current;
       if (!engine || !cameraReady) {
         nativeInputRef.current?.click();
         return;
       }
 
+      capturingRef.current = true;
+      setIsCapturing(true);
       if (settings.shutterFeedback) {
         setShutterFlash(true);
-        window.setTimeout(() => setShutterFlash(false), 150);
+        window.setTimeout(() => setShutterFlash(false), 130);
       }
       if (settings.vibration && navigator.vibrate) {
         navigator.vibrate(14);
       }
 
+      const mirrorX = facing === 'user';
       try {
         const wantsBracketHdr =
           !forceBurst &&
@@ -564,7 +875,12 @@ export default function App() {
           (mode === 'mountain' || mode === 'sunrise' || mode === 'fog' || mode === 'ultrahd');
 
         if (wantsBracketHdr) {
-          const bracket = await engine.captureExposureBracket(videoRef.current, [-1.4, 0, 1.4]);
+          const bracket = await engine.captureExposureBracket(
+            videoRef.current,
+            [-1.4, 0, 1.4],
+            settings.aspectRatio,
+            mirrorX,
+          );
           void enqueueAndSave(
             bracket.blobs,
             bracket.width,
@@ -578,23 +894,51 @@ export default function App() {
         const burstCount = forceBurst
           ? 5
           : mode === 'night' || settings.quality === 'ultra'
-            ? 5
-            : settings.quality === 'balanced' && mode !== 'fast'
+            ? 4
+            : settings.quality === 'balanced' && mode !== 'fast' && !capabilities.imageCaptureSupported
               ? 3
               : 1;
 
         if (burstCount > 1) {
-          const burst = await engine.captureBurst(videoRef.current, burstCount);
+          const burst = await engine.captureBurst(
+            videoRef.current,
+            burstCount,
+            settings.aspectRatio,
+            mirrorX,
+          );
           void enqueueAndSave(burst.blobs, burst.width, burst.height, burst.method, false);
         } else {
-          const shot = await engine.captureStill(videoRef.current, manual.flash, true);
+          const shot = await engine.captureStill(videoRef.current, {
+            flash: manual.flash,
+            preferMaxRes: true,
+            aspectRatio: settings.aspectRatio,
+            mirrorX,
+          });
+          // Anti-blur buffer check for stream captures only (never downgrades ImageCapture takePhoto!)
+          if (
+            shot.method === 'video-frame' &&
+            settings.antiBlurBuffer &&
+            recentFramesRef.current.length > 0
+          ) {
+            const best = recentFramesRef.current.reduce((a, b) =>
+              b.sharpness > a.sharpness ? b : a,
+            );
+            const age = performance.now() - best.ts;
+            if (age < 1200 && best.sharpness > metrics.sharpnessScore * 1.25) {
+              void enqueueAndSave([best.blob, shot.blob], best.w, best.h, 'video-frame', false);
+              return;
+            }
+          }
           void enqueueAndSave([shot.blob], shot.width, shot.height, shot.method, false);
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Capture failed');
+      } finally {
+        capturingRef.current = false;
+        setIsCapturing(false);
       }
     },
-    [cameraReady, capabilities.exposureCompensation, enqueueAndSave, manual.flash, mode, settings, showToast],
+    [cameraReady, capabilities.exposureCompensation, capabilities.imageCaptureSupported, enqueueAndSave, facing, manual.flash, metrics.sharpnessScore, mode, settings, showToast],
   );
 
   const handleShutterClick = useCallback(() => {
@@ -620,7 +964,6 @@ export default function App() {
     }
   }, [performCapture, settings.timer]);
 
-  // Handle native camera or gallery file import
   const handleFileImport = useCallback(
     async (file: File | undefined, method: 'native-input' | 'gallery-import') => {
       if (!file) return;
@@ -638,11 +981,18 @@ export default function App() {
   );
 
   const handleManualChange = useCallback(async (patch: Partial<ManualCameraState>) => {
-    setManual((prev) => {
-      const next = { ...prev, ...patch };
-      void engineRef.current?.applyManualState(patch);
-      return next;
-    });
+    if (patch.zoom !== undefined) {
+      const clamped = engineRef.current?.queueZoom(patch.zoom) ?? patch.zoom;
+      setManual((prev) => ({ ...prev, zoom: clamped }));
+      const rest = { ...patch };
+      delete rest.zoom;
+      if (Object.keys(rest).length > 0) {
+        await engineRef.current?.applyManualState(rest);
+      }
+      return;
+    }
+    setManual((prev) => ({ ...prev, ...patch }));
+    await engineRef.current?.applyManualState(patch);
   }, []);
 
   const handleFogPreset = useCallback(
@@ -656,15 +1006,26 @@ export default function App() {
     [updateSettings],
   );
 
+  // Honest One-Tap Clear: ZERO hardcoded 48% fallback!
   const handleOneTapClear = useCallback(() => {
-    const target = Math.max(48, metrics.recommendedStrength);
+    if (metrics.fogLevel === 'clear' || metrics.fogLevel === 'uncertain') {
+      updateSettings({ fogStrength: 0, fogPreset: 'off' });
+      showToast(
+        metrics.fogLevel === 'uncertain'
+          ? 'Haze uncertain — use slider to adjust manually'
+          : 'Scene is clear — dehaze off',
+        2600,
+      );
+      return;
+    }
+    const target = metrics.recommendedStrength;
     updateSettings({
       fogStrength: target,
       fogPreset: target >= 75 ? 'heavy' : target >= 50 ? 'medium' : 'natural',
     });
     if (mode !== 'fog') setMode('fog');
-    showToast(`Dehaze set to ${target}%`);
-  }, [metrics.recommendedStrength, mode, showToast, updateSettings]);
+    showToast(`${t.fogLabels[metrics.fogLevel]} — dehaze ${target}%`);
+  }, [metrics.fogLevel, metrics.recommendedStrength, mode, showToast, t.fogLabels, updateSettings]);
 
   const cycleFlash = () => {
     const order: FlashMode[] = capabilities.torch
@@ -688,13 +1049,28 @@ export default function App() {
     updateSettings({ aspectRatio: next });
   };
 
+  // Correctly mapped tap-to-focus honoring object-cover crop & front mirrorX
   const handlePreviewTap = async (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!cameraReady) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const nx = (e.clientX - rect.left) / rect.width;
-    const ny = (e.clientY - rect.top) / rect.height;
-    setFocusRing({ x: nx * 100, y: ny * 100, key: Date.now() });
-    await engineRef.current?.tapToFocus(nx, ny);
+    if (!cameraReady || !videoRef.current) return;
+    const wrap = previewWrapRef.current ?? e.currentTarget;
+    const rect = wrap.getBoundingClientRect();
+    const sensor = mapTouchToSensorCoords(
+      e.clientX,
+      e.clientY,
+      rect,
+      videoRef.current.videoWidth,
+      videoRef.current.videoHeight,
+      facing === 'user',
+    );
+    const uiX = ((e.clientX - rect.left) / rect.width) * 100;
+    const uiY = ((e.clientY - rect.top) / rect.height) * 100;
+
+    const result = await engineRef.current?.tapToFocus(sensor.x, sensor.y);
+    const supported = Boolean(result?.supported && result?.applied);
+    setFocusRing({ x: uiX, y: uiY, key: Date.now(), supported });
+    if (!supported) {
+      showToast('Manual tap-focus not supported by browser', 1800);
+    }
     window.setTimeout(() => setFocusRing((r) => (r && Date.now() - r.key > 1100 ? null : r)), 1200);
   };
 
@@ -716,11 +1092,8 @@ export default function App() {
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY,
       );
-      const nextZoom = Math.max(
-        capabilities.zoom.min,
-        Math.min(capabilities.zoom.max, pinchRef.current.zoom * (dist / pinchRef.current.dist)),
-      );
-      void handleManualChange({ zoom: Number(nextZoom.toFixed(2)) });
+      const rawZoom = pinchRef.current.zoom * (dist / pinchRef.current.dist);
+      void handleManualChange({ zoom: rawZoom });
     }
   };
 
@@ -745,16 +1118,18 @@ export default function App() {
       thumbBlob,
       adjustments,
       hasEnhanced: true,
+      processingState: 'ready',
       engineUsed: 'Edited',
     });
     await refreshGallery();
     showToast(t.saved);
   };
 
+  // Only expose genuine zoom stops that fall inside real track capabilities
   const zoomStops = useMemo(() => {
     if (!capabilities.zoom) return [];
     const { min, max } = capabilities.zoom;
-    const candidates = [0.6, 1, 2, 3, 5].filter((z) => z >= min - 0.05 && z <= max + 0.05);
+    const candidates = [0.5, 1, 2, 3, 5].filter((z) => z >= min - 0.01 && z <= max + 0.01);
     return candidates.length >= 2 ? candidates : [];
   }, [capabilities.zoom]);
 
@@ -775,7 +1150,6 @@ export default function App() {
 
   return (
     <main className="camera-viewport relative flex flex-col justify-between bg-black text-white">
-      {/* Hidden native camera & gallery file inputs (works everywhere including iOS/desktop without stream) */}
       <input
         ref={nativeInputRef}
         type="file"
@@ -802,11 +1176,7 @@ export default function App() {
       <header className="safe-top z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent pb-2">
         <div className="flex items-center gap-1">
           {(capabilities.torch || capabilities.flash) && (
-            <TopIconBtn
-              label="Flash"
-              active={manual.flash !== 'off'}
-              onClick={cycleFlash}
-            >
+            <TopIconBtn label="Flash" active={manual.flash !== 'off'} onClick={cycleFlash}>
               {manual.flash === 'off' ? (
                 <ZapOff className="h-[18px] w-[18px]" aria-hidden="true" />
               ) : (
@@ -825,11 +1195,7 @@ export default function App() {
           >
             {settings.autoHdr ? (capabilities.exposureCompensation ? 'HDR+' : 'DRC') : 'HDR'}
           </button>
-          <TopIconBtn
-            label={`Timer ${settings.timer}s`}
-            active={settings.timer > 0}
-            onClick={cycleTimer}
-          >
+          <TopIconBtn label={`Timer ${settings.timer}s`} active={settings.timer > 0} onClick={cycleTimer}>
             <div className="flex items-center gap-0.5">
               <Timer className="h-[17px] w-[17px]" aria-hidden="true" />
               {settings.timer > 0 && <span className="text-[10px] font-bold">{settings.timer}</span>}
@@ -885,7 +1251,7 @@ export default function App() {
           if (capabilities.zoom) void handleManualChange({ zoom: 1 });
         }}
       >
-        {/* Source video element (hidden visually when WebGL2 shader canvas is active) */}
+        {/* Video stays mounted throughout normal operation (never unmounted by mode/slider changes!) */}
         <video
           ref={videoRef}
           playsInline
@@ -896,63 +1262,65 @@ export default function App() {
           } ${webglActive && cameraReady ? 'opacity-0' : 'opacity-100'}`}
         />
 
-        {/* Real-time WebGL2 GPU dehazed preview */}
+        {/* Real-time WebGL2 GPU dehazed + EIS preview */}
         <div
           className={`pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden ${
             cameraReady ? '' : 'hidden'
           }`}
         >
-          <div className={`relative flex items-center justify-center overflow-hidden ${aspectFrameClass}`}>
+          <div
+            ref={previewWrapRef}
+            className={`relative flex items-center justify-center overflow-hidden ${aspectFrameClass}`}
+          >
             <canvas
               ref={canvasRef}
               className={`h-full w-full object-cover ${cameraReady && webglActive ? 'block' : 'hidden'}`}
             />
 
-          {/* Composition grid overlays */}
-          {cameraReady && settings.grid !== 'off' && (
-            <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-              {settings.grid === 'thirds' ? (
-                <>
-                  <div className="absolute inset-y-0 left-1/3 w-px bg-white/25" />
-                  <div className="absolute inset-y-0 left-2/3 w-px bg-white/25" />
-                  <div className="absolute inset-x-0 top-1/3 h-px bg-white/25" />
-                  <div className="absolute inset-x-0 top-2/3 h-px bg-white/25" />
-                </>
-              ) : (
-                <>
-                  <div className="absolute inset-y-0 left-[38.2%] w-px bg-white/25" />
-                  <div className="absolute inset-y-0 left-[61.8%] w-px bg-white/25" />
-                  <div className="absolute inset-x-0 top-[38.2%] h-px bg-white/25" />
-                  <div className="absolute inset-x-0 top-[61.8%] h-px bg-white/25" />
-                </>
-              )}
-            </div>
-          )}
+            {cameraReady && settings.grid !== 'off' && (
+              <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                {settings.grid === 'thirds' ? (
+                  <>
+                    <div className="absolute inset-y-0 left-1/3 w-px bg-white/25" />
+                    <div className="absolute inset-y-0 left-2/3 w-px bg-white/25" />
+                    <div className="absolute inset-x-0 top-1/3 h-px bg-white/25" />
+                    <div className="absolute inset-x-0 top-2/3 h-px bg-white/25" />
+                  </>
+                ) : (
+                  <>
+                    <div className="absolute inset-y-0 left-[38.2%] w-px bg-white/25" />
+                    <div className="absolute inset-y-0 left-[61.8%] w-px bg-white/25" />
+                    <div className="absolute inset-x-0 top-[38.2%] h-px bg-white/25" />
+                    <div className="absolute inset-x-0 top-[61.8%] h-px bg-white/25" />
+                  </>
+                )}
+              </div>
+            )}
 
-          {/* Horizon level indicator */}
-          {cameraReady && settings.horizonLevel && (
-            <div
-              className="pointer-events-none absolute inset-0 flex items-center justify-center"
-              aria-hidden="true"
-            >
+            {cameraReady && settings.horizonLevel && (
               <div
-                className={`h-[1.5px] w-28 transition-transform duration-75 ${
-                  Math.abs(horizon.angle) < 1.5 ? 'bg-[#C5F86B]' : 'bg-white/70'
-                }`}
-                style={{ transform: `rotate(${-horizon.angle}deg)` }}
-              />
-            </div>
-          )}
+                className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                aria-hidden="true"
+              >
+                <div
+                  className={`h-[1.5px] w-28 transition-transform duration-75 ${
+                    Math.abs(horizon.angle) < 1.5 ? 'bg-[#C5F86B]' : 'bg-white/70'
+                  }`}
+                  style={{ transform: `rotate(${-horizon.angle}deg)` }}
+                />
+              </div>
+            )}
 
-          {/* Tap-to-focus ring */}
-          {focusRing && (
-            <div
-              key={focusRing.key}
-              style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
-              className="animate-focus-ring pointer-events-none absolute h-14 w-14 rounded-lg border-[1.5px] border-[#C5F86B]"
-              aria-hidden="true"
-            />
-          )}
+            {focusRing && (
+              <div
+                key={focusRing.key}
+                style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
+                className={`animate-focus-ring pointer-events-none absolute h-14 w-14 rounded-lg border-[1.5px] ${
+                  focusRing.supported ? 'border-[#C5F86B]' : 'border-white/55 border-dashed'
+                }`}
+                aria-hidden="true"
+              />
+            )}
           </div>
         </div>
 
@@ -963,7 +1331,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Fog indicator / compare pill */}
+        {/* Honest Haze label & Hold-to-Compare button (no invented percentages!) */}
         {cameraReady && (
           <button
             type="button"
@@ -977,20 +1345,25 @@ export default function App() {
             }}
             onPointerLeave={() => setCompareOriginal(false)}
             onPointerCancel={() => setCompareOriginal(false)}
-            className="absolute top-2 left-2.5 z-10 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium tabular-nums text-white backdrop-blur-md"
+            className="absolute top-2 left-2.5 z-10 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md"
           >
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                compareOriginal ? 'bg-white' : metrics.fogScore >= 0.35 ? 'bg-[#C5F86B]' : 'bg-white/60'
+                compareOriginal
+                  ? 'bg-white'
+                  : metrics.fogLevel !== 'clear' && metrics.fogLevel !== 'uncertain'
+                    ? 'bg-[#C5F86B]'
+                    : 'bg-white/50'
               }`}
             />
-            {compareOriginal
-              ? t.original
-              : `${t.fogLevel} ${Math.round(metrics.fogScore * 100)}%`}
+            {compareOriginal ? t.original : t.fogLabels[metrics.fogLevel]}
           </button>
         )}
 
-        {/* Short scene suggestion (only when actionable) */}
+        {/* Optional Developer Diagnostics Panel (disabled by default) */}
+        <DiagnosticsPanel visible={settings.diagnosticsVisible} data={diagnostics} />
+
+        {/* Short scene suggestion (only during meaningful instability / obstruction / heavy haze) */}
         {cameraReady && metrics.suggestion && !compareOriginal && (
           <div className="pointer-events-none absolute top-11 left-1/2 z-10 -translate-x-1/2 rounded-full bg-black/68 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-white backdrop-blur-md">
             <span className="inline-flex items-center gap-1.5">
@@ -1002,7 +1375,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Countdown overlay */}
         {countdown !== null && (
           <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-black/35">
             <span className="tabular-nums text-7xl font-semibold text-white drop-shadow-lg">
@@ -1011,12 +1383,11 @@ export default function App() {
           </div>
         )}
 
-        {/* Immediate shutter flash */}
         {shutterFlash && (
           <div className="animate-shutter-flash pointer-events-none absolute inset-0 z-30 bg-white" />
         )}
 
-        {/* Camera unavailable / permission fallback (also lets users import & dehaze instantly!) */}
+        {/* Camera unavailable / permission fallback */}
         {!cameraReady && (
           <div className="z-20 mx-auto flex max-w-xs flex-col items-center px-6 text-center">
             <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-full border border-white/15 bg-[#151515]">
@@ -1059,7 +1430,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Transient status toast */}
         {toast && (
           <div className="pointer-events-none absolute bottom-3 left-1/2 z-30 -translate-x-1/2 rounded-full bg-[#151515]/92 px-3.5 py-1.5 text-[11px] font-medium whitespace-nowrap text-white shadow-lg backdrop-blur-md">
             {toast}
@@ -1068,8 +1438,11 @@ export default function App() {
       </div>
 
       {/* LOWER CONTROLS: Zoom/Lenses + Fog Slider + Modes + Shutter */}
-      <section className="safe-bottom z-20 flex flex-col gap-2 bg-black pt-2">
-        {/* Hardware Zoom / Multi-Lens selector (only shown when genuinely supported) */}
+      <section
+        className="safe-bottom z-20 flex flex-col gap-2 bg-black pt-2"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {/* Dynamic optical lenses or genuine clamped hardware zoom stops */}
         {(zoomStops.length > 0 || rearLenses.length > 1) && cameraReady && (
           <div className="flex items-center justify-center gap-1.5">
             {rearLenses.length > 1 && facing === 'environment'
@@ -1091,7 +1464,8 @@ export default function App() {
                   <button
                     key={z}
                     type="button"
-                    onClick={() => void handleManualChange({ zoom: z })}
+                    title="Digital track zoom"
+                    onClick={() => setManual((prev) => ({ ...prev, zoom: z }))}
                     className={`min-w-[34px] rounded-full px-2.5 py-1 text-[11px] font-semibold tabular-nums transition-colors ${
                       Math.abs(manual.zoom - z) < 0.15
                         ? 'bg-[#C5F86B] text-black'
@@ -1104,8 +1478,12 @@ export default function App() {
           </div>
         )}
 
-        {/* Dedicated Live Fog Removal Slider + One-Tap Clear */}
-        <div className="mx-auto flex w-full max-w-md items-center gap-2.5 px-3">
+        {/* Dedicated Live Fog Removal Slider + One-Tap Clear (isolated from mode swipe!) */}
+        <div
+          className="mx-auto flex w-full max-w-md items-center gap-2.5 px-3"
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
             onClick={handleOneTapClear}
@@ -1121,7 +1499,7 @@ export default function App() {
               value={settings.fogStrength}
               min={0}
               max={100}
-              defaultValue={55}
+              defaultValue={0}
               unit="%"
               hideLabel
               onChange={(v) =>
@@ -1134,10 +1512,11 @@ export default function App() {
           </span>
         </div>
 
-        {/* Horizontally swipeable Camera Modes */}
+        {/* Horizontally swipeable Camera Modes (never restarts camera!) */}
         <nav
           aria-label="Camera modes"
           className="no-scrollbar flex items-center gap-1 overflow-x-auto px-4 py-0.5"
+          style={{ touchAction: 'pan-x' }}
         >
           {MODES.map((m) => {
             const active = mode === m;
@@ -1168,7 +1547,6 @@ export default function App() {
             settings.leftHanded ? 'flex-row-reverse' : 'flex-row'
           }`}
         >
-          {/* Recent thumbnail / Gallery button */}
           <button
             type="button"
             onClick={() => setGalleryOpen(true)}
@@ -1190,7 +1568,6 @@ export default function App() {
             )}
           </button>
 
-          {/* Large Circular White Shutter Button */}
           <button
             type="button"
             onClick={handleShutterClick}
@@ -1206,8 +1583,9 @@ export default function App() {
             onPointerLeave={() => {
               if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
             }}
+            disabled={isCapturing}
             aria-label="Capture photo"
-            className="relative flex h-[74px] w-[74px] items-center justify-center rounded-full border-[3px] border-white/95 p-1 transition-transform active:scale-95"
+            className="relative flex h-[74px] w-[74px] items-center justify-center rounded-full border-[3px] border-white/95 p-1 transition-transform active:scale-95 disabled:opacity-75"
           >
             <span className="h-full w-full rounded-full bg-white transition-colors" />
             {processingCount > 0 && (
@@ -1218,7 +1596,6 @@ export default function App() {
             )}
           </button>
 
-          {/* Right cluster: Pro controls + Switch camera */}
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -1243,7 +1620,6 @@ export default function App() {
         </div>
       </section>
 
-      {/* Pro controls & live tools bottom sheet */}
       <ProControlsSheet
         open={proOpen}
         onClose={() => setProOpen(false)}
@@ -1258,7 +1634,6 @@ export default function App() {
         metrics={metrics}
       />
 
-      {/* Settings dialog */}
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -1272,7 +1647,6 @@ export default function App() {
         }}
       />
 
-      {/* Local IndexedDB Gallery */}
       <GalleryView
         open={galleryOpen}
         photos={photos}
@@ -1301,7 +1675,6 @@ export default function App() {
         }}
       />
 
-      {/* Full-screen non-destructive Photo Editor */}
       {editingPhoto && (
         <PhotoEditor
           photo={editingPhoto}
@@ -1311,7 +1684,6 @@ export default function App() {
         />
       )}
 
-      {/* High-quality Export Modal */}
       <ExportModal
         photo={exportingPhoto}
         defaultFormat={settings.exportFormat}

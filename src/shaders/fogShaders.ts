@@ -1,7 +1,7 @@
 import type { CameraMode } from '../types';
 
 export interface PreviewShaderParams {
-  fogStrength: number; // 0..1
+  fogStrength: number; // 0..1 (0 = exact raw original pixels!)
   mode: CameraMode;
   airlight: [number, number, number];
   exposureEV: number; // software preview trim (-1..1)
@@ -10,6 +10,11 @@ export interface PreviewShaderParams {
   clippingWarnings: boolean;
   compareOriginal: boolean;
   mirrorX: boolean;
+  // GPU Electronic Image Stabilization affine transform
+  eisTx?: number;
+  eisTy?: number;
+  eisAngle?: number;
+  eisScale?: number;
 }
 
 const VERT_SRC = `#version 300 es
@@ -17,9 +22,18 @@ precision highp float;
 in vec2 a_pos;
 in vec2 a_uv;
 uniform float u_mirrorX;
+uniform vec2 u_eisOffset;
+uniform float u_eisAngle;
+uniform float u_eisScale;
 out vec2 v_uv;
 void main() {
-  v_uv = vec2(mix(a_uv.x, 1.0 - a_uv.x, u_mirrorX), a_uv.y);
+  // Apply GPU-accelerated EIS around center with safe crop scale (zero black borders)
+  vec2 centered = a_uv - 0.5;
+  float c = cos(u_eisAngle);
+  float s = sin(u_eisAngle);
+  vec2 rotated = mat2(c, -s, s, c) * (centered / max(1.0, u_eisScale));
+  vec2 uv = clamp(rotated + 0.5 + u_eisOffset, 0.0, 1.0);
+  v_uv = vec2(mix(uv.x, 1.0 - uv.x, u_mirrorX), uv.y);
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }`;
 
@@ -36,11 +50,12 @@ uniform vec3 u_airlight;        // estimated atmospheric light (0.6..0.98)
 uniform float u_contrastBoost;  // mode-driven local contrast
 uniform float u_satBoost;       // mode-driven saturation recovery
 uniform float u_warmth;         // subtle color balance (-0.1..0.1)
+uniform float u_sharpen;        // 0..1 edge-aware sharpen
 uniform float u_exposure;       // EV multiplier bias
 uniform float u_brightness;     // -0.35..0.35
-uniform float u_sharpen;        // 0..1 edge-aware sharpen
 uniform float u_skyProtect;     // 0..1
 uniform float u_skinProtect;    // 0..1
+uniform float u_cinematic;      // 0 or 1 filmic curve
 uniform float u_focusPeaking;   // 0 or 1
 uniform float u_clipWarnings;   // 0 or 1
 uniform float u_compare;        // 0 = enhanced, 1 = original
@@ -65,93 +80,102 @@ float skinMask(vec3 c) {
 
 void main() {
   vec3 orig = texture(u_tex, v_uv).rgb;
-
-  // Compute fast local neighborhood for edge-preserving veil & sharpening
-  vec2 d1 = u_texel * 2.5;
-  vec2 d2 = u_texel * 7.5;
-  vec3 nL = texture(u_tex, clamp(v_uv + vec2(-d1.x, 0.0), 0.0, 1.0)).rgb;
-  vec3 nR = texture(u_tex, clamp(v_uv + vec2(d1.x, 0.0), 0.0, 1.0)).rgb;
-  vec3 nT = texture(u_tex, clamp(v_uv + vec2(0.0, -d1.y), 0.0, 1.0)).rgb;
-  vec3 nB = texture(u_tex, clamp(v_uv + vec2(0.0, d1.y), 0.0, 1.0)).rgb;
-
-  vec3 fTL = texture(u_tex, clamp(v_uv + vec2(-d2.x, -d2.y), 0.0, 1.0)).rgb;
-  vec3 fTR = texture(u_tex, clamp(v_uv + vec2(d2.x, -d2.y), 0.0, 1.0)).rgb;
-  vec3 fBL = texture(u_tex, clamp(v_uv + vec2(-d2.x, d2.y), 0.0, 1.0)).rgb;
-  vec3 fBR = texture(u_tex, clamp(v_uv + vec2(d2.x, d2.y), 0.0, 1.0)).rgb;
-
   vec3 col = orig;
 
-  // Optional exposure/brightness trim even when fogStrength == 0
+  // Apply explicit exposure/brightness trim if non-zero
   if (abs(u_exposure) > 0.001) {
     col *= exp2(u_exposure);
   }
-  col = clamp(col + u_brightness, 0.0, 1.0);
+  if (abs(u_brightness) > 0.001) {
+    col = clamp(col + u_brightness, 0.0, 1.0);
+  }
 
-  if (u_compare < 0.5 && u_strength > 0.005) {
-    // 1. Multi-radius smoothed dark-channel estimate (reduces halos)
-    float dc0 = darkChannel(col);
-    float dcNear = min(min(darkChannel(nL), darkChannel(nR)), min(darkChannel(nT), darkChannel(nB)));
-    float dcWide = (darkChannel(fTL) + darkChannel(fTR) + darkChannel(fBL) + darkChannel(fBR)) * 0.25;
-    float dcSmooth = mix(min(dc0, dcNear), dcWide, 0.55);
+  // Exact bypass when holding to compare or when dehaze slider is 0% (unless cinematic tone)
+  if (u_compare < 0.5 && (u_strength > 0.005 || u_cinematic > 0.5)) {
+    vec2 d1 = u_texel * 2.5;
+    vec2 d2 = u_texel * 8.0;
+    vec3 nL = texture(u_tex, clamp(v_uv + vec2(-d1.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 nR = texture(u_tex, clamp(v_uv + vec2(d1.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 nT = texture(u_tex, clamp(v_uv + vec2(0.0, -d1.y), 0.0, 1.0)).rgb;
+    vec3 nB = texture(u_tex, clamp(v_uv + vec2(0.0, d1.y), 0.0, 1.0)).rgb;
 
-    vec3 A = max(u_airlight, vec3(0.62));
-    float normDark = min(min(col.r / A.r, col.g / A.g), col.b / A.b);
-    float veil = mix(dcSmooth / max(A.g, 0.65), normDark, 0.35);
+    vec3 fTL = texture(u_tex, clamp(v_uv + vec2(-d2.x, -d2.y), 0.0, 1.0)).rgb;
+    vec3 fTR = texture(u_tex, clamp(v_uv + vec2(d2.x, -d2.y), 0.0, 1.0)).rgb;
+    vec3 fBL = texture(u_tex, clamp(v_uv + vec2(-d2.x, d2.y), 0.0, 1.0)).rgb;
+    vec3 fBR = texture(u_tex, clamp(v_uv + vec2(d2.x, d2.y), 0.0, 1.0)).rgb;
 
-    // 2. Sky / cloud / snow soft protection
-    float lum = luminance(col);
-    float maxC = max(col.r, max(col.g, col.b));
-    float minC = min(col.r, min(col.g, col.b));
-    float sat = maxC > 0.001 ? (maxC - minC) / maxC : 0.0;
-    float skyW = smoothstep(0.70, 0.94, lum) * (1.0 - smoothstep(0.10, 0.30, sat));
-    float upperBias = smoothstep(0.65, 0.05, v_uv.y); // UV y=0 is top after flip
-    float protect = clamp(skyW * (0.45 + 0.55 * upperBias) * u_skyProtect, 0.0, 0.85);
+    if (u_strength > 0.005) {
+      // 1. Multi-radius dark-channel veil estimate (eliminates halos around edges)
+      float dc0 = darkChannel(col);
+      float dcNear = min(min(darkChannel(nL), darkChannel(nR)), min(darkChannel(nT), darkChannel(nB)));
+      float dcWide = (darkChannel(fTL) + darkChannel(fTR) + darkChannel(fBL) + darkChannel(fBR)) * 0.25;
+      float dcSmooth = mix(min(dc0, dcNear), dcWide, 0.45);
 
-    // 3. Human skin protection
-    float skinW = skinMask(col) * u_skinProtect;
+      vec3 A = max(u_airlight, vec3(0.62));
+      float normDark = min(min(col.r / A.r, col.g / A.g), col.b / A.b);
+      float veil = mix(dcSmooth / max(A.g, 0.65), normDark, 0.42);
 
-    float omega = clamp(u_strength * 0.82 * (1.0 - protect) * (1.0 - 0.58 * skinW), 0.0, 0.84);
-    float t = clamp(1.0 - omega * veil, 0.24, 1.0);
+      // 2. Sky / cloud / snow soft protection
+      float lum = luminance(col);
+      float maxC = max(col.r, max(col.g, col.b));
+      float minC = min(col.r, min(col.g, col.b));
+      float sat = maxC > 0.001 ? (maxC - minC) / maxC : 0.0;
+      float skyW = smoothstep(0.72, 0.95, lum) * (1.0 - smoothstep(0.10, 0.28, sat));
+      float upperBias = smoothstep(0.65, 0.05, v_uv.y);
+      float protect = clamp(skyW * (0.40 + 0.60 * upperBias) * u_skyProtect, 0.0, 0.85);
 
-    // Atmospheric scattering recovery
-    vec3 rec = (col - A) / t + A;
-    // Shadow guard: never crush deep shadows to pure zero
-    rec = max(rec, col * mix(0.28, 0.14, u_strength));
-    rec = clamp(rec, 0.0, 1.0);
+      // 3. Human skin protection
+      float skinW = skinMask(col) * u_skinProtect;
 
-    // Blend recovered image smoothly with original
-    col = mix(col, rec, clamp(u_strength * 0.95, 0.0, 1.0));
+      // Progressive atmospheric inversion scaling smoothly from 0% -> 100%
+      float omega = clamp(u_strength * 0.92 * (1.0 - protect) * (1.0 - 0.55 * skinW), 0.0, 0.92);
+      float t0 = mix(0.32, 0.16, u_strength);
+      float t = clamp(1.0 - omega * veil, t0, 1.0);
 
-    // 4. Local multi-scale clarity (Retinex-inspired detail lift)
-    vec3 localAvg = (nL + nR + nT + nB + fTL + fTR + fBL + fBR) * 0.125;
-    float lumRec = luminance(col);
-    float lumAvg = luminance(localAvg);
-    float localDiff = lumRec - lumAvg;
-    float clarityGain = u_contrastBoost * u_strength * (1.0 - 0.6 * skyW) * (1.0 - 0.5 * skinW);
-    col += vec3(localDiff * clarityGain);
+      vec3 rec = (col - A) / t + A;
+      // Gentle shadow floor guard prevents crushed blacks
+      rec = max(rec, col * mix(0.26, 0.10, u_strength));
+      rec = clamp(rec, 0.0, 1.0);
+      col = mix(col, rec, clamp(u_strength, 0.0, 1.0));
 
-    // 5. Gentle S-curve midtone contrast + shadow lift
-    float lumPost = luminance(clamp(col, 0.0, 1.0));
-    float shadowLift = (1.0 - smoothstep(0.0, 0.36, lumPost)) * 0.045 * u_strength;
-    col += vec3(shadowLift);
+      // 4. Local multi-scale clarity (Retinex detail recovery)
+      vec3 localAvg = (nL + nR + nT + nB + fTL + fTR + fBL + fBR) * 0.125;
+      float localDiff = luminance(col) - luminance(localAvg);
+      float clarityGain = u_contrastBoost * u_strength * (1.0 - 0.65 * skyW) * (1.0 - 0.5 * skinW);
+      col += vec3(localDiff * clarityGain);
 
-    // 6. Natural vibrance / saturation compensation (avoids oversaturation)
-    float curMax = max(col.r, max(col.g, col.b));
-    float curMin = min(col.r, min(col.g, col.b));
-    float curSat = curMax > 0.001 ? (curMax - curMin) / curMax : 0.0;
-    float vibGain = u_satBoost * u_strength * (1.0 - curSat * 0.72) * (1.0 - 0.55 * skinW);
-    float gray = luminance(col);
-    col = mix(vec3(gray), col, 1.0 + vibGain);
+      // 5. Midtone shadow lift
+      float lumPost = luminance(clamp(col, 0.0, 1.0));
+      col += vec3((1.0 - smoothstep(0.0, 0.34, lumPost)) * 0.04 * u_strength);
 
-    // 7. Subtle warmth / cool fog compensation
-    col.r += u_warmth * u_strength;
-    col.b -= u_warmth * u_strength * 0.8;
+      // 6. Natural vibrance compensation (protects already saturated colors & skin)
+      float curMax = max(col.r, max(col.g, col.b));
+      float curMin = min(col.r, min(col.g, col.b));
+      float curSat = curMax > 0.001 ? (curMax - curMin) / curMax : 0.0;
+      float vibGain = u_satBoost * u_strength * (1.0 - curSat * 0.72) * (1.0 - 0.55 * skinW);
+      float gray = luminance(col);
+      col = mix(vec3(gray), col, 1.0 + vibGain);
 
-    // 8. Edge-aware unsharp mask (suppress flat noise regions)
-    vec3 fineAvg = (nL + nR + nT + nB) * 0.25;
-    float edgeMag = abs(luminance(nR) - luminance(nL)) + abs(luminance(nB) - luminance(nT));
-    float edgeGate = smoothstep(0.025, 0.11, edgeMag);
-    col += (orig - fineAvg) * (u_sharpen * edgeGate * (1.0 - 0.5 * skinW));
+      // 7. Subtle mode color warmth
+      col.r += u_warmth * u_strength;
+      col.b -= u_warmth * u_strength * 0.8;
+
+      // 8. Edge-aware unsharp mask
+      vec3 fineAvg = (nL + nR + nT + nB) * 0.25;
+      float edgeMag = abs(luminance(nR) - luminance(nL)) + abs(luminance(nB) - luminance(nT));
+      float edgeGate = smoothstep(0.03, 0.12, edgeMag);
+      col += (orig - fineAvg) * (u_sharpen * u_strength * edgeGate * (1.0 - 0.55 * skinW));
+    }
+
+    // Distinct filmic S-curve for Cinematic mode
+    if (u_cinematic > 0.5) {
+      vec3 s = clamp(col, 0.0, 1.0);
+      vec3 curve = s * s * (3.0 - 2.0 * s);
+      col = mix(s, curve, 0.42);
+      col.r += 0.014;
+      col.b -= 0.010;
+      col = clamp(col, 0.0, 1.0);
+    }
 
     // Soft highlight roll-off to preserve clouds and snow
     vec3 over = max(col - 0.90, 0.0);
@@ -161,10 +185,11 @@ void main() {
 
   // Optional live Focus Peaking (Sobel edge highlight in #C5F86B)
   if (u_focusPeaking > 0.5) {
-    float lL = luminance(nL);
-    float lR = luminance(nR);
-    float lT = luminance(nT);
-    float lB = luminance(nB);
+    vec2 dp = u_texel * 2.0;
+    float lL = luminance(texture(u_tex, clamp(v_uv + vec2(-dp.x, 0.0), 0.0, 1.0)).rgb);
+    float lR = luminance(texture(u_tex, clamp(v_uv + vec2(dp.x, 0.0), 0.0, 1.0)).rgb);
+    float lT = luminance(texture(u_tex, clamp(v_uv + vec2(0.0, -dp.y), 0.0, 1.0)).rgb);
+    float lB = luminance(texture(u_tex, clamp(v_uv + vec2(0.0, dp.y), 0.0, 1.0)).rgb);
     float grad = abs(lR - lL) + abs(lB - lT);
     float peak = smoothstep(0.14, 0.28, grad);
     col = mix(col, vec3(0.773, 0.973, 0.420), peak * 0.9);
@@ -200,23 +225,25 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
 function getModeShaderTuning(mode: CameraMode) {
   switch (mode) {
     case 'fog':
-      return { contrastBoost: 0.48, satBoost: 0.24, warmth: 0.015, sharpen: 0.45, skyProtect: 0.85, skinProtect: 0.85 };
+      return { contrastBoost: 0.62, satBoost: 0.26, warmth: 0.01, sharpen: 0.52, skyProtect: 0.85, skinProtect: 0.85, cinematic: 0 };
     case 'mountain':
-      return { contrastBoost: 0.56, satBoost: 0.20, warmth: -0.01, sharpen: 0.55, skyProtect: 0.92, skinProtect: 0.7 };
+      return { contrastBoost: 0.68, satBoost: 0.22, warmth: -0.008, sharpen: 0.58, skyProtect: 0.92, skinProtect: 0.7, cinematic: 0 };
     case 'forest':
-      return { contrastBoost: 0.42, satBoost: 0.30, warmth: 0.008, sharpen: 0.45, skyProtect: 0.75, skinProtect: 0.75 };
+      return { contrastBoost: 0.48, satBoost: 0.34, warmth: 0.008, sharpen: 0.46, skyProtect: 0.75, skinProtect: 0.75, cinematic: 0 };
     case 'sunrise':
-      return { contrastBoost: 0.34, satBoost: 0.22, warmth: 0.045, sharpen: 0.35, skyProtect: 0.95, skinProtect: 0.85 };
+      return { contrastBoost: 0.36, satBoost: 0.22, warmth: 0.048, sharpen: 0.34, skyProtect: 0.96, skinProtect: 0.85, cinematic: 0 };
     case 'night':
-      return { contrastBoost: 0.24, satBoost: 0.14, warmth: 0.0, sharpen: 0.18, skyProtect: 0.5, skinProtect: 0.85 };
+      return { contrastBoost: 0.24, satBoost: 0.14, warmth: 0.0, sharpen: 0.16, skyProtect: 0.5, skinProtect: 0.85, cinematic: 0 };
     case 'portrait':
-      return { contrastBoost: 0.22, satBoost: 0.12, warmth: 0.018, sharpen: 0.20, skyProtect: 0.8, skinProtect: 1.0 };
+      return { contrastBoost: 0.22, satBoost: 0.10, warmth: 0.018, sharpen: 0.18, skyProtect: 0.8, skinProtect: 1.0, cinematic: 0 };
+    case 'cinematic':
+      return { contrastBoost: 0.40, satBoost: 0.16, warmth: 0.022, sharpen: 0.32, skyProtect: 0.88, skinProtect: 0.90, cinematic: 1 };
     case 'ultrahd':
-      return { contrastBoost: 0.45, satBoost: 0.18, warmth: 0.005, sharpen: 0.50, skyProtect: 0.88, skinProtect: 0.85 };
+      return { contrastBoost: 0.50, satBoost: 0.18, warmth: 0.005, sharpen: 0.52, skyProtect: 0.88, skinProtect: 0.85, cinematic: 0 };
     case 'fast':
-      return { contrastBoost: 0.28, satBoost: 0.16, warmth: 0.0, sharpen: 0.22, skyProtect: 0.8, skinProtect: 0.8 };
+      return { contrastBoost: 0.28, satBoost: 0.16, warmth: 0.0, sharpen: 0.20, skyProtect: 0.8, skinProtect: 0.8, cinematic: 0 };
     default:
-      return { contrastBoost: 0.38, satBoost: 0.20, warmth: 0.008, sharpen: 0.38, skyProtect: 0.85, skinProtect: 0.88 };
+      return { contrastBoost: 0.42, satBoost: 0.20, warmth: 0.006, sharpen: 0.36, skyProtect: 0.85, skinProtect: 0.88, cinematic: 0 };
   }
 }
 
@@ -230,7 +257,7 @@ export class WebGL2FogRenderer {
   private contextLost = false;
   private canvas: HTMLCanvasElement;
   private smoothedAirlight: [number, number, number] = [0.92, 0.92, 0.94];
-  private smoothedStrength = 0.5;
+  private smoothedStrength = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -276,7 +303,6 @@ export class WebGL2FogRenderer {
       }
       this.program = prog;
 
-      // Fullscreen quad: x, y, u, v (flip Y on texture upload or UV)
       const quad = new Float32Array([
         -1, -1, 0, 1,
         1, -1, 1, 1,
@@ -313,6 +339,9 @@ export class WebGL2FogRenderer {
         'u_tex',
         'u_texel',
         'u_mirrorX',
+        'u_eisOffset',
+        'u_eisAngle',
+        'u_eisScale',
         'u_strength',
         'u_airlight',
         'u_contrastBoost',
@@ -323,6 +352,7 @@ export class WebGL2FogRenderer {
         'u_sharpen',
         'u_skyProtect',
         'u_skinProtect',
+        'u_cinematic',
         'u_focusPeaking',
         'u_clipWarnings',
         'u_compare',
@@ -357,21 +387,22 @@ export class WebGL2FogRenderer {
           : video.height;
     if (srcW <= 0 || srcH <= 0) return false;
 
-    // Match canvas backing store to source aspect with adaptive DPR cap for smooth mobile FPS
-    if (this.canvas.width !== srcW || this.canvas.height !== srcH) {
-      // Keep live preview texture responsive on slower phones
-      const maxDim = 1280;
-      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-      const tw = Math.max(2, Math.round(srcW * scale));
-      const th = Math.max(2, Math.round(srcH * scale));
-      if (this.canvas.width !== tw || this.canvas.height !== th) {
-        this.canvas.width = tw;
-        this.canvas.height = th;
-      }
+    // Cap backing store at 1280px max edge for smooth mobile 30-60 FPS
+    const maxDim = 1280;
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const tw = Math.max(2, Math.round(srcW * scale));
+    const th = Math.max(2, Math.round(srcH * scale));
+    if (this.canvas.width !== tw || this.canvas.height !== th) {
+      this.canvas.width = tw;
+      this.canvas.height = th;
     }
 
-    // Exponential smoothing prevents flickering between frames
-    this.smoothedStrength += (params.fogStrength - this.smoothedStrength) * 0.25;
+    // Smooth strength updates while ensuring 0 snaps cleanly to exact 0
+    if (params.fogStrength <= 0.001) {
+      this.smoothedStrength = 0;
+    } else {
+      this.smoothedStrength += (params.fogStrength - this.smoothedStrength) * 0.35;
+    }
     for (let i = 0; i < 3; i++) {
       this.smoothedAirlight[i] += (params.airlight[i] - this.smoothedAirlight[i]) * 0.12;
     }
@@ -392,6 +423,9 @@ export class WebGL2FogRenderer {
     gl.uniform1i(this.uniforms.u_tex, 0);
     gl.uniform2f(this.uniforms.u_texel, 1 / this.canvas.width, 1 / this.canvas.height);
     gl.uniform1f(this.uniforms.u_mirrorX, params.mirrorX ? 1 : 0);
+    gl.uniform2f(this.uniforms.u_eisOffset, params.eisTx ?? 0, params.eisTy ?? 0);
+    gl.uniform1f(this.uniforms.u_eisAngle, params.eisAngle ?? 0);
+    gl.uniform1f(this.uniforms.u_eisScale, params.eisScale ?? 1);
     gl.uniform1f(this.uniforms.u_strength, this.smoothedStrength);
     gl.uniform3f(
       this.uniforms.u_airlight,
@@ -407,6 +441,7 @@ export class WebGL2FogRenderer {
     gl.uniform1f(this.uniforms.u_sharpen, tuning.sharpen);
     gl.uniform1f(this.uniforms.u_skyProtect, tuning.skyProtect);
     gl.uniform1f(this.uniforms.u_skinProtect, tuning.skinProtect);
+    gl.uniform1f(this.uniforms.u_cinematic, tuning.cinematic);
     gl.uniform1f(this.uniforms.u_focusPeaking, params.focusPeaking ? 1 : 0);
     gl.uniform1f(this.uniforms.u_clipWarnings, params.clippingWarnings ? 1 : 0);
     gl.uniform1f(this.uniforms.u_compare, params.compareOriginal ? 1 : 0);

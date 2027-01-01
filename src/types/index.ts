@@ -6,6 +6,7 @@ export type CameraMode =
   | 'sunrise'
   | 'night'
   | 'portrait'
+  | 'cinematic'
   | 'ultrahd'
   | 'pro'
   | 'fast';
@@ -13,6 +14,8 @@ export type CameraMode =
 export type FogPreset = 'off' | 'natural' | 'light' | 'medium' | 'heavy' | 'extreme' | 'custom';
 
 export type ProcessingQuality = 'instant' | 'balanced' | 'ultra' | 'original';
+
+export type StabilizationMode = 'off' | 'standard' | 'strong';
 
 export type AspectRatioOption = 'original' | '4:3' | '3:2' | '16:9' | '9:16' | '1:1';
 
@@ -34,7 +37,8 @@ export interface LensInfo {
   deviceId: string;
   label: string;
   facing: 'environment' | 'user' | 'unknown';
-  kindLabel: string; // e.g., 'Wide', 'Ultra-Wide', 'Tele', 'Front', 'Main'
+  kindLabel: string; // e.g., '1×', 'Ultra', 'Tele', 'Front', 'Main'
+  opticalFactor?: number;
   score: number;
 }
 
@@ -46,6 +50,7 @@ export interface RangeCap {
 
 export interface HardwareCapabilities {
   facingModes: string[];
+  deviceLabel: string;
   zoom?: RangeCap;
   exposureCompensation?: RangeCap;
   iso?: RangeCap;
@@ -62,10 +67,12 @@ export interface HardwareCapabilities {
   photoHeight?: RangeCap;
   maxStreamWidth: number;
   maxStreamHeight: number;
+  activeFps: number;
   webgl2Supported: boolean;
   webgpuSupported: boolean;
   wasmSupported: boolean;
   offscreenCanvasSupported: boolean;
+  rvfcSupported: boolean;
   deviceMemoryGB: number;
   hardwareConcurrency: number;
 }
@@ -83,19 +90,27 @@ export interface ManualCameraState {
   flash: FlashMode;
 }
 
+export type FogClassification = 'clear' | 'light' | 'moderate' | 'heavy' | 'uncertain';
+
 export interface SceneMetrics {
   meanLuminance: number; // 0..1
   contrastStd: number; // 0..1
   dynamicRange: number; // p98 - p02 in 0..1
   meanSaturation: number; // 0..1
-  fogScore: number; // 0..1 estimated atmospheric haze density
-  fogLevel: 'clear' | 'light' | 'moderate' | 'heavy' | 'extreme';
-  recommendedStrength: number; // 0..100
+  edgeDensity: number; // 0..1 fraction of strong gradient pixels
+  textureScore: number; // 0..1 local patch variance
+  fogScore: number; // 0..1 internal raw atmospheric haze estimate
+  fogConfidence: number; // 0..1 confidence that scene is genuine outdoor haze (not wall/indoor)
+  fogLevel: FogClassification;
+  indoorLikely: boolean;
+  recommendedStrength: number; // 0..100 (0 when clear/uncertain)
   highlightClipRatio: number; // 0..1 pixels >= 250
   shadowClipRatio: number; // 0..1 pixels <= 5
-  sharpnessScore: number; // Laplacian variance proxy
+  sharpnessScore: number; // Laplacian variance proxy (0..100)
   noiseEstimate: number; // Immerkaer sigma estimate (0..1)
-  motionScore: number; // Frame-to-frame diff (0..1)
+  motionScore: number; // normalized jitter score (0..1)
+  motionSpeedPxPerSec: number; // global flow speed normalized to 160px width
+  isPanning: boolean;
   obstructedLens: boolean;
   lowLight: boolean;
   overexposed: boolean;
@@ -110,6 +125,49 @@ export interface SceneMetrics {
   histogramL: number[]; // 64 bins
   suggestion: string | null;
   atmosphericLight: [number, number, number]; // 0..1 RGB
+}
+
+export interface EisState {
+  enabled: boolean;
+  active: boolean;
+  mode: StabilizationMode;
+  tx: number; // normalized GPU UV offset (-maxShift..maxShift)
+  ty: number;
+  angle: number; // radians
+  cropScale: number; // >= 1.0 adaptive safe crop preventing black borders
+  confidence: number; // 0..1
+  inliers: number;
+  tracked: number;
+  isPanning: boolean;
+  jitterMagnitude: number; // normalized px/frame jitter before compensation
+  rawSpeedPxPerSec: number;
+  status: 'off' | 'tracking' | 'low-confidence' | 'resetting';
+}
+
+export interface DiagnosticsSnapshot {
+  deviceLabel: string;
+  previewWidth: number;
+  previewHeight: number;
+  lastCaptureWidth: number;
+  lastCaptureHeight: number;
+  lastCaptureMethod: string;
+  measuredFps: number;
+  frameProcessMs: number;
+  droppedFrames: number;
+  zoomValue: number;
+  zoomIsHardware: boolean;
+  focusMode: string;
+  eisStatus: string;
+  eisConfidence: number;
+  eisCropScale: number;
+  fogLabel: FogClassification;
+  fogConfidence: number;
+  shakeWarning: boolean;
+  motionSpeed: number;
+  queueDepth: number;
+  activePipeline: string;
+  rvfcActive: boolean;
+  webglActive: boolean;
 }
 
 export interface DehazeParams {
@@ -200,13 +258,15 @@ export interface PhotoMetadata {
   framesMerged: number;
   captureMethod: 'image-capture' | 'video-frame' | 'native-input' | 'gallery-import';
   processingMs: number;
-  engineUsed: string; // e.g., 'DCP+Guided+Wasm', 'WebGL2', 'Original'
+  engineUsed: string;
   sceneFogScore: number;
+  sceneFogLabel?: FogClassification;
   sceneSharpness: number;
   isFavorite: boolean;
   isDeleted: boolean;
   deletedAt: number | null;
   hasEnhanced: boolean;
+  processingState?: 'pending' | 'ready' | 'fallback';
   adjustments?: EditorAdjustments;
 }
 
@@ -218,13 +278,16 @@ export interface PhotoRecord extends PhotoMetadata {
 
 export interface AppSettings {
   defaultCamera: 'environment' | 'user';
-  resolutionPreset: 'max' | '4k-cap' | '1080p';
+  resolutionPreset: 'max' | '1080p' | '720p';
   defaultMode: CameraMode;
   quality: ProcessingQuality;
   fogPreset: FogPreset;
   fogStrength: number;
   autoDehaze: boolean;
   autoHdr: boolean;
+  stabilization: StabilizationMode;
+  antiBlurBuffer: boolean;
+  diagnosticsVisible: boolean;
   sharpness: number; // 0..100
   noiseReduction: number; // 0..100
   exportFormat: ExportFormat;
@@ -248,15 +311,18 @@ export interface AppSettings {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   defaultCamera: 'environment',
-  resolutionPreset: 'max',
-  defaultMode: 'fog',
+  resolutionPreset: '1080p',
+  defaultMode: 'auto',
   quality: 'balanced',
-  fogPreset: 'medium',
-  fogStrength: 55,
+  fogPreset: 'off',
+  fogStrength: 0,
   autoDehaze: true,
   autoHdr: true,
-  sharpness: 38,
-  noiseReduction: 28,
+  stabilization: 'standard',
+  antiBlurBuffer: true,
+  diagnosticsVisible: false,
+  sharpness: 32,
+  noiseReduction: 26,
   exportFormat: 'jpeg',
   exportQuality: 96,
   saveOriginal: true,
@@ -280,6 +346,8 @@ export interface ProcessingReport {
   engineUsed: string;
   fogScoreBefore: number;
   fogScoreAfter: number;
+  fogLabelBefore: FogClassification;
+  fogConfidence: number;
   sharpnessScore: number;
   contrastBefore: number;
   contrastAfter: number;

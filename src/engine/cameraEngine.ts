@@ -1,4 +1,5 @@
 import type {
+  AspectRatioOption,
   CameraErrorState,
   FlashMode,
   HardwareCapabilities,
@@ -46,6 +47,18 @@ type ExtendedCapabilities = MediaTrackCapabilities & {
   facingMode?: string[];
 };
 
+export interface FocusResult {
+  supported: boolean;
+  applied: boolean;
+  mode: string;
+}
+
+export interface TrackEventCallbacks {
+  onEnded?: () => void;
+  onMute?: () => void;
+  onUnmute?: () => void;
+}
+
 function toRangeCap(
   c: { min?: number; max?: number; step?: number } | undefined,
   fallbackStep = 0.1,
@@ -60,12 +73,24 @@ function toRangeCap(
   };
 }
 
+export function clampToRangeCap(value: number, cap: RangeCap): number {
+  const clamped = Math.max(cap.min, Math.min(cap.max, value));
+  if (cap.step <= 0) return clamped;
+  const steps = Math.round((clamped - cap.min) / cap.step);
+  return Math.max(cap.min, Math.min(cap.max, Number((cap.min + steps * cap.step).toFixed(4))));
+}
+
 export function classifyLens(device: MediaDeviceInfo): LensInfo {
   const raw = device.label || '';
   const lower = raw.toLowerCase();
 
   let facing: LensInfo['facing'] = 'unknown';
-  if (lower.includes('front') || lower.includes('user') || lower.includes('selfie') || lower.includes('facing front')) {
+  if (
+    lower.includes('front') ||
+    lower.includes('user') ||
+    lower.includes('selfie') ||
+    lower.includes('facing front')
+  ) {
     facing = 'user';
   } else if (
     lower.includes('back') ||
@@ -76,32 +101,40 @@ export function classifyLens(device: MediaDeviceInfo): LensInfo {
     facing = 'environment';
   }
 
-  let kindLabel = facing === 'user' ? 'Front' : 'Main';
+  let kindLabel = facing === 'user' ? 'Front' : '1×';
+  let opticalFactor = 1;
   let score = facing === 'environment' ? 100 : facing === 'user' ? 20 : 50;
 
   if (lower.includes('ultra') && lower.includes('wide')) {
-    kindLabel = 'Ultra';
+    kindLabel = '0.5×';
+    opticalFactor = 0.5;
     score -= 10;
-  } else if (lower.includes('0.5') || lower.includes('0,5')) {
-    kindLabel = 'Ultra';
+  } else if (lower.includes('0.5') || lower.includes('0,5') || lower.includes('0.6')) {
+    kindLabel = '0.5×';
+    opticalFactor = 0.5;
     score -= 10;
-  } else if (lower.includes('tele') || lower.includes('zoom') || lower.includes('periscope')) {
+  } else if (lower.includes('tele') || lower.includes('periscope')) {
     kindLabel = 'Tele';
+    opticalFactor = 3;
     score -= 5;
   } else if (lower.includes('macro') || lower.includes('depth')) {
     kindLabel = 'Macro';
     score -= 40;
   } else if (lower.includes('wide') || lower.includes('main') || lower.includes('camera2 0')) {
     kindLabel = '1×';
+    opticalFactor = 1;
     score += 25;
   }
 
-  // Prefer primary rear camera index 0 on Android Chrome ("camera2 0, facing back")
   if (/camera2?\s*0\b/i.test(lower) && facing === 'environment') {
     score += 20;
   }
-  // Avoid virtual IR/depth/aux streams
-  if (lower.includes('infrared') || lower.includes('ir ') || lower.includes('virtual') || lower.includes('depth')) {
+  if (
+    lower.includes('infrared') ||
+    lower.includes('ir ') ||
+    lower.includes('virtual') ||
+    lower.includes('depth')
+  ) {
     score -= 80;
   }
 
@@ -110,6 +143,7 @@ export function classifyLens(device: MediaDeviceInfo): LensInfo {
     label: raw || (facing === 'user' ? 'Front Camera' : 'Rear Camera'),
     facing,
     kindLabel,
+    opticalFactor,
     score,
   };
 }
@@ -139,6 +173,7 @@ export function detectSystemCapabilities(): Pick<
   | 'webgpuSupported'
   | 'wasmSupported'
   | 'offscreenCanvasSupported'
+  | 'rvfcSupported'
   | 'deviceMemoryGB'
   | 'hardwareConcurrency'
 > {
@@ -151,11 +186,16 @@ export function detectSystemCapabilities(): Pick<
   }
 
   const nav = navigator as Navigator & { deviceMemory?: number; gpu?: unknown };
+  const rvfcSupported =
+    typeof HTMLVideoElement !== 'undefined' &&
+    'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+
   return {
     webgl2Supported,
     webgpuSupported: typeof nav.gpu === 'object' && nav.gpu !== null,
     wasmSupported: typeof WebAssembly === 'object' && typeof WebAssembly.instantiate === 'function',
     offscreenCanvasSupported: typeof OffscreenCanvas !== 'undefined',
+    rvfcSupported,
     deviceMemoryGB: typeof nav.deviceMemory === 'number' ? nav.deviceMemory : 4,
     hardwareConcurrency: navigator.hardwareConcurrency || 4,
   };
@@ -194,7 +234,7 @@ export function mapCameraError(err: unknown): CameraErrorState {
     return {
       code: 'constraint',
       title: 'Resolution Unavailable',
-      message: 'Requested camera mode is not supported on this device. Falling back to best available.',
+      message: 'Requested camera mode is not supported. Falling back to best available.',
       recoverable: true,
     };
   }
@@ -214,13 +254,94 @@ export function mapCameraError(err: unknown): CameraErrorState {
   };
 }
 
+/**
+ * Compute crop rectangle so saved photograph strictly matches selected preview aspect ratio.
+ */
+export function computeAspectCrop(
+  srcW: number,
+  srcH: number,
+  ratio: AspectRatioOption,
+): { sx: number; sy: number; sw: number; sh: number } {
+  if (ratio === 'original' || srcW <= 0 || srcH <= 0) {
+    return { sx: 0, sy: 0, sw: srcW, sh: srcH };
+  }
+  const target =
+    ratio === '1:1'
+      ? 1
+      : ratio === '4:3'
+        ? 4 / 3
+        : ratio === '3:2'
+          ? 3 / 2
+          : ratio === '16:9'
+            ? 16 / 9
+            : 9 / 16;
+  const srcRatio = srcW / srcH;
+  if (srcRatio > target) {
+    const sw = Math.max(2, Math.round(srcH * target));
+    return { sx: Math.floor((srcW - sw) / 2), sy: 0, sw, sh: srcH };
+  }
+  const sh = Math.max(2, Math.round(srcW / target));
+  return { sx: 0, sy: Math.floor((srcH - sh) / 2), sw: srcW, sh };
+}
+
+/**
+ * Map a touch/click coordinate inside a CSS object-cover container to normalized [0..1]
+ * sensor coordinates, accounting for aspect crop, mirrorX (front camera), and orientation.
+ */
+export function mapTouchToSensorCoords(
+  clientX: number,
+  clientY: number,
+  containerRect: DOMRect,
+  videoWidth: number,
+  videoHeight: number,
+  mirrorX: boolean,
+): { x: number; y: number } {
+  if (containerRect.width <= 0 || containerRect.height <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+    return { x: 0.5, y: 0.5 };
+  }
+  const cRatio = containerRect.width / containerRect.height;
+  const vRatio = videoWidth / videoHeight;
+
+  let drawW: number;
+  let drawH: number;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  // object-cover scales video up to completely fill container
+  if (vRatio > cRatio) {
+    drawH = containerRect.height;
+    drawW = drawH * vRatio;
+    offsetX = (drawW - containerRect.width) * 0.5;
+  } else {
+    drawW = containerRect.width;
+    drawH = drawW / vRatio;
+    offsetY = (drawH - containerRect.height) * 0.5;
+  }
+
+  let nx = (clientX - containerRect.left + offsetX) / drawW;
+  const ny = (clientY - containerRect.top + offsetY) / drawH;
+  if (mirrorX) nx = 1 - nx;
+
+  return {
+    x: Math.max(0, Math.min(1, nx)),
+    y: Math.max(0, Math.min(1, ny)),
+  };
+}
+
 export class CameraEngine {
   private stream: MediaStream | null = null;
   private videoTrack: MediaStreamTrack | null = null;
   private imageCapture: ImageCaptureLike | null = null;
   private photoCaps: ImageCaptureCapabilitiesLike | null = null;
+  private openGeneration = 0;
+  private activeOpenPromise: Promise<unknown> | null = null;
+  private zoomQueueBusy = false;
+  private pendingZoom: number | null = null;
+  private lastAppliedZoom: number | null = null;
+  private focusModeActive = 'auto';
   private capabilities: HardwareCapabilities = {
     facingModes: [],
+    deviceLabel: '',
     focusModes: [],
     exposureModes: [],
     whiteBalanceModes: [],
@@ -229,6 +350,7 @@ export class CameraEngine {
     imageCaptureSupported: false,
     maxStreamWidth: 0,
     maxStreamHeight: 0,
+    activeFps: 0,
     ...detectSystemCapabilities(),
   };
 
@@ -240,6 +362,10 @@ export class CameraEngine {
     return this.videoTrack;
   }
 
+  getFocusMode(): string {
+    return this.focusModeActive;
+  }
+
   getCapabilities(): HardwareCapabilities {
     return this.capabilities;
   }
@@ -249,138 +375,205 @@ export class CameraEngine {
     return this.videoTrack.getSettings();
   }
 
+  /**
+   * Single-flight camera opener with generation counter.
+   * Prevents duplicate getUserMedia streams, race conditions, and leaked tracks.
+   * Requests a stable 1080p/720p preview stream at 30 FPS while preserving MAX still
+   * resolution via ImageCapture.takePhoto().
+   */
   async open(options: {
     facing: 'environment' | 'user';
     deviceId?: string;
-    resolutionPreset: 'max' | '4k-cap' | '1080p';
-  }): Promise<{ stream: MediaStream; capabilities: HardwareCapabilities; settings: MediaTrackSettings }> {
-    this.stop();
+    resolutionPreset: 'max' | '1080p' | '720p';
+    callbacks?: TrackEventCallbacks;
+  }): Promise<{
+    stream: MediaStream;
+    capabilities: HardwareCapabilities;
+    settings: MediaTrackSettings;
+    superseded?: boolean;
+  }> {
+    const gen = ++this.openGeneration;
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw Object.assign(new Error('getUserMedia is not available in this context.'), {
-        name: 'NotSupportedError',
-      });
-    }
-
-    const idealWidth =
-      options.resolutionPreset === 'max' ? 4096 : options.resolutionPreset === '4k-cap' ? 3840 : 1920;
-    const idealHeight =
-      options.resolutionPreset === 'max' ? 3072 : options.resolutionPreset === '4k-cap' ? 2160 : 1080;
-
-    const attempts: MediaStreamConstraints[] = [
-      {
-        audio: false,
-        video: options.deviceId
-          ? {
-              deviceId: { exact: options.deviceId },
-              width: { ideal: idealWidth },
-              height: { ideal: idealHeight },
-              frameRate: { ideal: 30, max: 60 },
-            }
-          : {
-              facingMode: { ideal: options.facing },
-              width: { ideal: idealWidth },
-              height: { ideal: idealHeight },
-              frameRate: { ideal: 30, max: 60 },
-            },
-      },
-      {
-        audio: false,
-        video: {
-          facingMode: { ideal: options.facing },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-      },
-      {
-        audio: false,
-        video: { facingMode: options.facing },
-      },
-      {
-        audio: false,
-        video: true,
-      },
-    ];
-
-    let stream: MediaStream | null = null;
-    let lastError: unknown;
-    for (const c of attempts) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(c);
-        break;
-      } catch (err) {
-        lastError = err;
-        const n = (err as { name?: string })?.name;
-        // Don't keep retrying if permission explicitly denied
-        if (n === 'NotAllowedError' || n === 'PermissionDeniedError') {
-          throw err;
-        }
+    // Wait briefly if a previous open call is mid-flight so drivers don't collide
+    if (this.activeOpenPromise) {
+      await this.activeOpenPromise.catch(() => {});
+      if (gen !== this.openGeneration) {
+        throw Object.assign(new Error('Camera initialization superseded'), { name: 'AbortError' });
       }
     }
 
-    if (!stream) {
-      throw lastError ?? new Error('Could not open camera stream.');
-    }
-
-    this.stream = stream;
-    const track = stream.getVideoTracks()[0];
-    if (!track) {
+    const doOpen = async () => {
       this.stop();
-      throw new Error('Camera stream contains no video track.');
-    }
-    this.videoTrack = track;
 
-    // Inspect track capabilities safely
-    const rawCaps: ExtendedCapabilities =
-      typeof track.getCapabilities === 'function' ? (track.getCapabilities() as ExtendedCapabilities) : {};
-    const settings = typeof track.getSettings === 'function' ? track.getSettings() : {};
-
-    // Initialize ImageCapture API when available
-    this.imageCapture = null;
-    this.photoCaps = null;
-    if (typeof window !== 'undefined' && typeof window.ImageCapture === 'function') {
-      try {
-        const ic = new window.ImageCapture(track);
-        this.imageCapture = ic;
-        try {
-          this.photoCaps = await ic.getPhotoCapabilities();
-        } catch {
-          this.photoCaps = null;
-        }
-      } catch {
-        this.imageCapture = null;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw Object.assign(new Error('getUserMedia is not available in this context.'), {
+          name: 'NotSupportedError',
+        });
       }
-    }
 
-    const fillModes = this.photoCaps?.fillLightMode ?? [];
-    const sys = detectSystemCapabilities();
+      // Stable preview stream sizing — max still capture still uses ImageCapture photoCapabilities.max
+      const idealWidth =
+        options.resolutionPreset === '720p' ? 1280 : options.resolutionPreset === 'max' ? 2560 : 1920;
+      const idealHeight =
+        options.resolutionPreset === '720p' ? 720 : options.resolutionPreset === 'max' ? 1440 : 1080;
 
-    this.capabilities = {
-      facingModes: rawCaps.facingMode ?? [],
-      zoom: toRangeCap(rawCaps.zoom, 0.1),
-      exposureCompensation: toRangeCap(rawCaps.exposureCompensation, 0.25),
-      iso: toRangeCap(rawCaps.iso, 50),
-      exposureTime: toRangeCap(rawCaps.exposureTime, 1),
-      colorTemperature: toRangeCap(rawCaps.colorTemperature, 100),
-      focusDistance: toRangeCap(rawCaps.focusDistance, 0.01),
-      focusModes: Array.isArray(rawCaps.focusMode) ? rawCaps.focusMode : [],
-      exposureModes: Array.isArray(rawCaps.exposureMode) ? rawCaps.exposureMode : [],
-      whiteBalanceModes: Array.isArray(rawCaps.whiteBalanceMode) ? rawCaps.whiteBalanceMode : [],
-      torch: rawCaps.torch === true,
-      flash: fillModes.includes('flash') || rawCaps.torch === true,
-      imageCaptureSupported: this.imageCapture !== null,
-      photoWidth: toRangeCap(this.photoCaps?.imageWidth ?? this.photoCaps?.photoWidth, 1),
-      photoHeight: toRangeCap(this.photoCaps?.imageHeight ?? this.photoCaps?.photoHeight, 1),
-      maxStreamWidth: settings.width ?? 0,
-      maxStreamHeight: settings.height ?? 0,
-      ...sys,
+      const attempts: MediaStreamConstraints[] = [
+        {
+          audio: false,
+          video: options.deviceId
+            ? {
+                deviceId: { exact: options.deviceId },
+                width: { ideal: idealWidth },
+                height: { ideal: idealHeight },
+                frameRate: { ideal: 30, max: 60 },
+              }
+            : {
+                facingMode: { ideal: options.facing },
+                width: { ideal: idealWidth },
+                height: { ideal: idealHeight },
+                frameRate: { ideal: 30, max: 60 },
+              },
+        },
+        {
+          audio: false,
+          video: {
+            facingMode: { ideal: options.facing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 },
+          },
+        },
+        {
+          audio: false,
+          video: { facingMode: options.facing },
+        },
+        {
+          audio: false,
+          video: true,
+        },
+      ];
+
+      let stream: MediaStream | null = null;
+      let lastError: unknown;
+      for (const c of attempts) {
+        if (gen !== this.openGeneration) {
+          throw Object.assign(new Error('Camera initialization superseded'), { name: 'AbortError' });
+        }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(c);
+          break;
+        } catch (err) {
+          lastError = err;
+          const n = (err as { name?: string })?.name;
+          if (n === 'NotAllowedError' || n === 'PermissionDeniedError') throw err;
+        }
+      }
+
+      if (!stream) throw lastError ?? new Error('Could not open camera stream.');
+
+      // If superseded while awaiting permission/hardware, immediately release leaked tracks!
+      if (gen !== this.openGeneration) {
+        for (const t of stream.getTracks()) t.stop();
+        throw Object.assign(new Error('Camera initialization superseded'), { name: 'AbortError' });
+      }
+
+      this.stream = stream;
+      const track = stream.getVideoTracks()[0];
+      if (!track) {
+        this.stop();
+        throw new Error('Camera stream contains no video track.');
+      }
+      this.videoTrack = track;
+
+      // Attach lifecycle interruption listeners
+      if (options.callbacks?.onEnded) track.addEventListener('ended', options.callbacks.onEnded);
+      if (options.callbacks?.onMute) track.addEventListener('mute', options.callbacks.onMute);
+      if (options.callbacks?.onUnmute) track.addEventListener('unmute', options.callbacks.onUnmute);
+
+      const rawCaps: ExtendedCapabilities =
+        typeof track.getCapabilities === 'function' ? (track.getCapabilities() as ExtendedCapabilities) : {};
+      const settings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+
+      // Establish stable continuous AF/AE/AWB ONCE at startup (never spammed later!)
+      const initAdv: Record<string, unknown> = {};
+      if (Array.isArray(rawCaps.focusMode) && rawCaps.focusMode.includes('continuous')) {
+        initAdv.focusMode = 'continuous';
+        this.focusModeActive = 'continuous';
+      } else if (Array.isArray(rawCaps.focusMode) && rawCaps.focusMode.length > 0) {
+        this.focusModeActive = rawCaps.focusMode[0];
+      } else {
+        this.focusModeActive = 'auto (browser)';
+      }
+      if (Array.isArray(rawCaps.exposureMode) && rawCaps.exposureMode.includes('continuous')) {
+        initAdv.exposureMode = 'continuous';
+      }
+      if (Array.isArray(rawCaps.whiteBalanceMode) && rawCaps.whiteBalanceMode.includes('continuous')) {
+        initAdv.whiteBalanceMode = 'continuous';
+      }
+      if (Object.keys(initAdv).length > 0) {
+        await this.applyAdvanced(initAdv);
+      }
+
+      // Initialize ImageCapture API for full-resolution still photography
+      this.imageCapture = null;
+      this.photoCaps = null;
+      if (typeof window !== 'undefined' && typeof window.ImageCapture === 'function') {
+        try {
+          const ic = new window.ImageCapture(track);
+          this.imageCapture = ic;
+          try {
+            this.photoCaps = await ic.getPhotoCapabilities();
+          } catch {
+            this.photoCaps = null;
+          }
+        } catch {
+          this.imageCapture = null;
+        }
+      }
+
+      const fillModes = this.photoCaps?.fillLightMode ?? [];
+      const sys = detectSystemCapabilities();
+      const sExt = settings as MediaTrackSettings & { zoom?: number };
+      this.lastAppliedZoom = typeof sExt.zoom === 'number' ? sExt.zoom : 1;
+
+      this.capabilities = {
+        facingModes: rawCaps.facingMode ?? [],
+        deviceLabel: track.label || (options.facing === 'user' ? 'Front Camera' : 'Rear Camera'),
+        zoom: toRangeCap(rawCaps.zoom, 0.1),
+        exposureCompensation: toRangeCap(rawCaps.exposureCompensation, 0.25),
+        iso: toRangeCap(rawCaps.iso, 50),
+        exposureTime: toRangeCap(rawCaps.exposureTime, 1),
+        colorTemperature: toRangeCap(rawCaps.colorTemperature, 100),
+        focusDistance: toRangeCap(rawCaps.focusDistance, 0.01),
+        focusModes: Array.isArray(rawCaps.focusMode) ? rawCaps.focusMode : [],
+        exposureModes: Array.isArray(rawCaps.exposureMode) ? rawCaps.exposureMode : [],
+        whiteBalanceModes: Array.isArray(rawCaps.whiteBalanceMode) ? rawCaps.whiteBalanceMode : [],
+        torch: rawCaps.torch === true,
+        flash: fillModes.includes('flash') || rawCaps.torch === true,
+        imageCaptureSupported: this.imageCapture !== null,
+        photoWidth: toRangeCap(this.photoCaps?.imageWidth ?? this.photoCaps?.photoWidth, 1),
+        photoHeight: toRangeCap(this.photoCaps?.imageHeight ?? this.photoCaps?.photoHeight, 1),
+        maxStreamWidth: settings.width ?? 0,
+        maxStreamHeight: settings.height ?? 0,
+        activeFps: settings.frameRate ?? 0,
+        ...sys,
+      };
+
+      return { stream, capabilities: this.capabilities, settings };
     };
 
-    return { stream, capabilities: this.capabilities, settings };
+    const p = doOpen();
+    this.activeOpenPromise = p;
+    try {
+      return await p;
+    } finally {
+      if (this.activeOpenPromise === p) this.activeOpenPromise = null;
+    }
   }
 
   async applyAdvanced(constraints: Record<string, unknown>): Promise<boolean> {
-    if (!this.videoTrack || typeof this.videoTrack.applyConstraints !== 'function') return false;
+    if (!this.videoTrack || this.videoTrack.readyState !== 'live') return false;
+    if (typeof this.videoTrack.applyConstraints !== 'function') return false;
     try {
       await this.videoTrack.applyConstraints({
         advanced: [constraints as MediaTrackConstraintSet],
@@ -391,18 +584,49 @@ export class CameraEngine {
     }
   }
 
+  /**
+   * Controlled queued zoom updater:
+   *  - Clamps strictly to track min/max/step
+   *  - Drops redundant intermediate pinch requests while driver is applying
+   *  - Never restarts the camera or floods constraints
+   */
+  queueZoom(targetZoom: number): number {
+    const cap = this.capabilities.zoom;
+    if (!cap) return 1;
+    const clamped = clampToRangeCap(targetZoom, cap);
+    if (this.lastAppliedZoom !== null && Math.abs(clamped - this.lastAppliedZoom) < Math.max(0.01, cap.step * 0.4)) {
+      return this.lastAppliedZoom;
+    }
+    this.pendingZoom = clamped;
+    if (!this.zoomQueueBusy) {
+      void this.flushZoomQueue();
+    }
+    return clamped;
+  }
+
+  private async flushZoomQueue(): Promise<void> {
+    this.zoomQueueBusy = true;
+    try {
+      while (this.pendingZoom !== null) {
+        const next = this.pendingZoom;
+        this.pendingZoom = null;
+        const ok = await this.applyAdvanced({ zoom: next });
+        if (ok) this.lastAppliedZoom = next;
+      }
+    } finally {
+      this.zoomQueueBusy = false;
+    }
+  }
+
   async applyManualState(state: Partial<ManualCameraState>): Promise<void> {
     const caps = this.capabilities;
-    const adv: Record<string, unknown> = {};
-
     if (state.zoom !== undefined && caps.zoom) {
-      adv.zoom = Math.max(caps.zoom.min, Math.min(caps.zoom.max, state.zoom));
+      this.queueZoom(state.zoom);
     }
+
+    const adv: Record<string, unknown> = {};
     if (state.exposureCompensation !== undefined && caps.exposureCompensation) {
-      adv.exposureCompensation = Math.max(
-        caps.exposureCompensation.min,
-        Math.min(caps.exposureCompensation.max, state.exposureCompensation),
-      );
+      adv.exposureCompensation = clampToRangeCap(state.exposureCompensation, caps.exposureCompensation);
     }
     if (state.exposureLock !== undefined && caps.exposureModes.length > 0) {
       const target = state.exposureLock ? 'manual' : 'continuous';
@@ -410,25 +634,25 @@ export class CameraEngine {
     }
     if (state.focusLock !== undefined && caps.focusModes.length > 0) {
       const target = state.focusLock ? 'manual' : 'continuous';
-      if (caps.focusModes.includes(target)) adv.focusMode = target;
+      if (caps.focusModes.includes(target)) {
+        adv.focusMode = target;
+        this.focusModeActive = target;
+      }
     }
     if (state.focusDistance !== undefined && state.focusDistance !== null && caps.focusDistance) {
-      if (caps.focusModes.includes('manual')) adv.focusMode = 'manual';
-      adv.focusDistance = Math.max(
-        caps.focusDistance.min,
-        Math.min(caps.focusDistance.max, state.focusDistance),
-      );
+      if (caps.focusModes.includes('manual')) {
+        adv.focusMode = 'manual';
+        this.focusModeActive = 'manual';
+      }
+      adv.focusDistance = clampToRangeCap(state.focusDistance, caps.focusDistance);
     }
     if (state.iso !== undefined && state.iso !== null && caps.iso) {
       if (caps.exposureModes.includes('manual')) adv.exposureMode = 'manual';
-      adv.iso = Math.max(caps.iso.min, Math.min(caps.iso.max, state.iso));
+      adv.iso = clampToRangeCap(state.iso, caps.iso);
     }
     if (state.exposureTime !== undefined && state.exposureTime !== null && caps.exposureTime) {
       if (caps.exposureModes.includes('manual')) adv.exposureMode = 'manual';
-      adv.exposureTime = Math.max(
-        caps.exposureTime.min,
-        Math.min(caps.exposureTime.max, state.exposureTime),
-      );
+      adv.exposureTime = clampToRangeCap(state.exposureTime, caps.exposureTime);
     }
     if (state.whiteBalanceMode !== undefined && caps.whiteBalanceModes.length > 0) {
       if (caps.whiteBalanceModes.includes(state.whiteBalanceMode)) {
@@ -441,10 +665,7 @@ export class CameraEngine {
       caps.colorTemperature
     ) {
       if (caps.whiteBalanceModes.includes('manual')) adv.whiteBalanceMode = 'manual';
-      adv.colorTemperature = Math.max(
-        caps.colorTemperature.min,
-        Math.min(caps.colorTemperature.max, state.colorTemperature),
-      );
+      adv.colorTemperature = clampToRangeCap(state.colorTemperature, caps.colorTemperature);
     }
     if (state.flash !== undefined && caps.torch) {
       adv.torch = state.flash === 'torch';
@@ -455,27 +676,75 @@ export class CameraEngine {
     }
   }
 
-  async tapToFocus(normX: number, normY: number): Promise<boolean> {
+  /** Honest tap-to-focus: reports whether hardware focus/POI actually succeeded. */
+  async tapToFocus(normX: number, normY: number): Promise<FocusResult> {
     const caps = this.capabilities;
+    const hasFocusMode =
+      caps.focusModes.includes('single-shot') || caps.focusModes.includes('continuous');
+    if (!hasFocusMode && !this.videoTrack) {
+      return { supported: false, applied: false, mode: 'unsupported' };
+    }
+    if (!hasFocusMode) {
+      // Browser does not expose pointsOfInterest / focusMode control — do NOT claim success
+      return { supported: false, applied: false, mode: 'auto (browser)' };
+    }
+
     const x = Math.max(0, Math.min(1, normX));
     const y = Math.max(0, Math.min(1, normY));
-    const adv: Record<string, unknown> = {
+    const targetMode = caps.focusModes.includes('single-shot') ? 'single-shot' : 'continuous';
+    const ok = await this.applyAdvanced({
       pointsOfInterest: [{ x, y }],
-    };
-    if (caps.focusModes.includes('single-shot')) {
-      adv.focusMode = 'single-shot';
-    } else if (caps.focusModes.includes('continuous')) {
-      adv.focusMode = 'continuous';
+      focusMode: targetMode,
+    });
+    if (ok) this.focusModeActive = targetMode;
+    return { supported: true, applied: ok, mode: this.focusModeActive };
+  }
+
+  private async frameToBlob(
+    source: HTMLVideoElement | ImageBitmap,
+    srcW: number,
+    srcH: number,
+    aspectRatio: AspectRatioOption,
+    mirrorX: boolean,
+    quality = 0.96,
+  ): Promise<{ blob: Blob; width: number; height: number }> {
+    const { sx, sy, sw, sh } = computeAspectCrop(srcW, srcH, aspectRatio);
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not create capture canvas context.');
+    if (mirrorX) {
+      ctx.translate(sw, 0);
+      ctx.scale(-1, 1);
     }
-    const ok = await this.applyAdvanced(adv);
-    return ok;
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to encode captured frame.'))),
+        'image/jpeg',
+        quality,
+      );
+    });
+    canvas.width = 0;
+    canvas.height = 0;
+    return { blob, width: sw, height: sh };
   }
 
   async captureStill(
     videoEl: HTMLVideoElement | null,
-    flash: FlashMode = 'off',
-    preferMaxRes = true,
+    options: {
+      flash?: FlashMode;
+      preferMaxRes?: boolean;
+      aspectRatio?: AspectRatioOption;
+      mirrorX?: boolean;
+    } = {},
   ): Promise<{ blob: Blob; width: number; height: number; method: 'image-capture' | 'video-frame' }> {
+    const flash = options.flash ?? 'off';
+    const preferMaxRes = options.preferMaxRes ?? true;
+    const aspectRatio = options.aspectRatio ?? 'original';
+    const mirrorX = options.mirrorX ?? false;
+
     // 1. Prefer genuine full-resolution ImageCapture.takePhoto()
     if (this.imageCapture) {
       try {
@@ -491,46 +760,45 @@ export class CameraEngine {
         if (flash === 'on' && this.photoCaps?.fillLightMode?.includes('flash')) {
           photoSettings.fillLightMode = 'flash';
         }
-        const blob = await this.imageCapture.takePhoto(
+        const rawBlob = await this.imageCapture.takePhoto(
           Object.keys(photoSettings).length > 0 ? photoSettings : undefined,
         );
-        const bmp = await createImageBitmap(blob);
-        const width = bmp.width;
-        const height = bmp.height;
+        const bmp = await createImageBitmap(rawBlob);
+        if (aspectRatio === 'original' && !mirrorX) {
+          const w = bmp.width;
+          const h = bmp.height;
+          bmp.close();
+          return { blob: rawBlob, width: w, height: h, method: 'image-capture' };
+        }
+        // Apply preview-matched crop/mirror while keeping full sensor pixel density
+        const framed = await this.frameToBlob(bmp, bmp.width, bmp.height, aspectRatio, mirrorX, 0.97);
         bmp.close();
-        return { blob, width, height, method: 'image-capture' };
+        return { ...framed, method: 'image-capture' };
       } catch {
-        // Fallback to video-frame capture below
+        // Fallback cleanly to video-frame capture below
       }
     }
 
-    // 2. Fallback: native full video stream frame (never upscaled, actual stream dimensions)
+    // 2. Fallback: native full video stream frame (framed & mirrored identically to preview)
     if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
       throw new Error('Video stream is not ready to capture a frame.');
     }
-    const width = videoEl.videoWidth;
-    const height = videoEl.videoHeight;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: false });
-    if (!ctx) throw new Error('Could not create capture canvas context.');
-    ctx.drawImage(videoEl, 0, 0, width, height);
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Failed to encode captured frame.'))),
-        'image/jpeg',
-        0.96,
-      );
-    });
-    canvas.width = 0;
-    canvas.height = 0;
-    return { blob, width, height, method: 'video-frame' };
+    const framed = await this.frameToBlob(
+      videoEl,
+      videoEl.videoWidth,
+      videoEl.videoHeight,
+      aspectRatio,
+      mirrorX,
+      0.96,
+    );
+    return { ...framed, method: 'video-frame' };
   }
 
   async captureExposureBracket(
     videoEl: HTMLVideoElement | null,
-    evOffsets: number[] = [-1.5, 0, 1.5],
+    evOffsets: number[] = [-1.4, 0, 1.4],
+    aspectRatio: AspectRatioOption = 'original',
+    mirrorX = false,
   ): Promise<{
     blobs: Blob[];
     width: number;
@@ -540,73 +808,98 @@ export class CameraEngine {
   }> {
     const evCap = this.capabilities.exposureCompensation;
     if (!evCap) {
-      const single = await this.captureStill(videoEl, 'off', true);
-      return { blobs: [single.blob], width: single.width, height: single.height, bracketed: false, method: single.method };
+      const single = await this.captureStill(videoEl, {
+        flash: 'off',
+        preferMaxRes: true,
+        aspectRatio,
+        mirrorX,
+      });
+      return {
+        blobs: [single.blob],
+        width: single.width,
+        height: single.height,
+        bracketed: false,
+        method: single.method,
+      };
     }
 
-    const prevSettings = this.getCurrentSettings() as (MediaTrackSettings & { exposureCompensation?: number }) | null;
+    const prevSettings = this.getCurrentSettings() as
+      | (MediaTrackSettings & { exposureCompensation?: number })
+      | null;
     const baseEv = prevSettings?.exposureCompensation ?? 0;
     const blobs: Blob[] = [];
     let w = 0;
     let h = 0;
     let method: 'image-capture' | 'video-frame' = 'video-frame';
 
-    for (const delta of evOffsets) {
-      const targetEv = Math.max(evCap.min, Math.min(evCap.max, baseEv + delta));
-      await this.applyAdvanced({ exposureCompensation: targetEv });
-      // Brief settle window for AE pipeline on physical sensor
-      await new Promise((r) => setTimeout(r, 90));
-      const frame = await this.captureStill(videoEl, 'off', false);
-      blobs.push(frame.blob);
-      w = frame.width;
-      h = frame.height;
-      method = frame.method;
+    try {
+      for (const delta of evOffsets) {
+        const targetEv = clampToRangeCap(baseEv + delta, evCap);
+        const applied = await this.applyAdvanced({ exposureCompensation: targetEv });
+        if (!applied && blobs.length > 0) break;
+        // Brief settle window for AE pipeline on physical sensor
+        await new Promise((r) => setTimeout(r, 85));
+        const frame = await this.captureStill(videoEl, {
+          flash: 'off',
+          preferMaxRes: false,
+          aspectRatio,
+          mirrorX,
+        });
+        blobs.push(frame.blob);
+        w = frame.width;
+        h = frame.height;
+        method = frame.method;
+      }
+    } finally {
+      // Always restore original exposure even if capture threw
+      await this.applyAdvanced({ exposureCompensation: baseEv });
     }
 
-    // Restore original EV
-    await this.applyAdvanced({ exposureCompensation: baseEv });
     return { blobs, width: w, height: h, bracketed: blobs.length >= 2, method };
   }
 
   async captureBurst(
     videoEl: HTMLVideoElement | null,
     frameCount: number,
+    aspectRatio: AspectRatioOption = 'original',
+    mirrorX = false,
   ): Promise<{ blobs: Blob[]; width: number; height: number; method: 'image-capture' | 'video-frame' }> {
     const count = Math.max(1, Math.min(8, frameCount));
     if (count === 1 || !videoEl || videoEl.videoWidth === 0) {
-      const single = await this.captureStill(videoEl, 'off', true);
+      const single = await this.captureStill(videoEl, {
+        flash: 'off',
+        preferMaxRes: true,
+        aspectRatio,
+        mirrorX,
+      });
       return { blobs: [single.blob], width: single.width, height: single.height, method: single.method };
     }
 
     const blobs: Blob[] = [];
-    const width = videoEl.videoWidth;
-    const height = videoEl.videoHeight;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Could not initialize burst canvas.');
-
+    let w = 0;
+    let h = 0;
     for (let i = 0; i < count; i++) {
-      ctx.drawImage(videoEl, 0, 0, width, height);
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob(
-          (b) => (b ? resolve(b) : reject(new Error('Burst frame encode failed'))),
-          'image/jpeg',
-          0.95,
-        );
-      });
-      blobs.push(blob);
+      const framed = await this.frameToBlob(
+        videoEl,
+        videoEl.videoWidth,
+        videoEl.videoHeight,
+        aspectRatio,
+        mirrorX,
+        0.95,
+      );
+      blobs.push(framed.blob);
+      w = framed.width;
+      h = framed.height;
       if (i < count - 1) {
         await new Promise((r) => setTimeout(r, 34));
       }
     }
-    canvas.width = 0;
-    canvas.height = 0;
-    return { blobs, width, height, method: 'video-frame' };
+    return { blobs, width: w, height: h, method: 'video-frame' };
   }
 
   stop(): void {
+    this.pendingZoom = null;
+    this.lastAppliedZoom = null;
     if (this.stream) {
       for (const t of this.stream.getTracks()) {
         try {

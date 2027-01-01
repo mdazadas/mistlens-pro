@@ -31,6 +31,7 @@ const MODES: CameraMode[] = [
   'sunrise',
   'night',
   'portrait',
+  'cinematic',
   'ultrahd',
   'pro',
   'fast',
@@ -113,14 +114,24 @@ export function SettingsModal({
           {/* Camera & Resolution */}
           <Section title="Camera">
             <SelectRow
-              label="Resolution"
+              label="Preview Resolution"
               value={settings.resolutionPreset}
               options={[
-                { value: 'max', label: 'Maximum Sensor' },
-                { value: '4k-cap', label: '4K Target' },
-                { value: '1080p', label: '1080p Fast' },
+                { value: '1080p', label: '1080p Stable (Default)' },
+                { value: '720p', label: '720p High FPS' },
+                { value: 'max', label: 'Max Preview Stream' },
               ]}
               onChange={(v) => onChange({ resolutionPreset: v as AppSettings['resolutionPreset'] })}
+            />
+            <SelectRow
+              label="Stabilization (EIS)"
+              value={settings.stabilization}
+              options={[
+                { value: 'off', label: 'Off' },
+                { value: 'standard', label: 'Standard (Recommended)' },
+                { value: 'strong', label: 'Strong' },
+              ]}
+              onChange={(v) => onChange({ stabilization: v as AppSettings['stabilization'] })}
             />
             <SelectRow
               label="Default Camera"
@@ -165,16 +176,16 @@ export function SettingsModal({
               value={settings.fogStrength}
               min={0}
               max={100}
-              defaultValue={55}
+              defaultValue={0}
               unit="%"
-              onChange={(v) => onChange({ fogStrength: v, fogPreset: 'custom' })}
+              onChange={(v) => onChange({ fogStrength: v, fogPreset: v === 0 ? 'off' : 'custom' })}
             />
             <RangeSlider
               label="Adaptive Sharpness"
               value={settings.sharpness}
               min={0}
               max={100}
-              defaultValue={38}
+              defaultValue={32}
               unit="%"
               onChange={(v) => onChange({ sharpness: v })}
             />
@@ -183,12 +194,12 @@ export function SettingsModal({
               value={settings.noiseReduction}
               min={0}
               max={100}
-              defaultValue={28}
+              defaultValue={26}
               unit="%"
               onChange={(v) => onChange({ noiseReduction: v })}
             />
             <ToggleRow
-              label="Auto Dehazing"
+              label="Auto Dehazing (Only in Haze)"
               checked={settings.autoDehaze}
               onChange={(v) => onChange({ autoDehaze: v })}
             />
@@ -196,6 +207,11 @@ export function SettingsModal({
               label="Auto HDR / Dynamic Range"
               checked={settings.autoHdr}
               onChange={(v) => onChange({ autoHdr: v })}
+            />
+            <ToggleRow
+              label="Anti-Blur Best Frame Buffer"
+              checked={settings.antiBlurBuffer}
+              onChange={(v) => onChange({ antiBlurBuffer: v })}
             />
             <SelectRow
               label="Performance Mode"
@@ -212,6 +228,11 @@ export function SettingsModal({
               label="Battery Saver (Lower FPS Preview)"
               checked={settings.batterySaver}
               onChange={(v) => onChange({ batterySaver: v })}
+            />
+            <ToggleRow
+              label="Developer Diagnostics Overlay"
+              checked={settings.diagnosticsVisible}
+              onChange={(v) => onChange({ diagnosticsVisible: v })}
             />
           </Section>
 

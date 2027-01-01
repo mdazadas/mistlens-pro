@@ -664,10 +664,15 @@ export function getModeDehazeDefaults(
       sharpen = Math.min(baseSharp, 0.22);
       denoise = Math.max(baseDenoise, 0.34);
       break;
+    case 'cinematic':
+      clahe = 0.26;
+      retinex = 0.14;
+      sharpen = Math.min(baseSharp, 0.32);
+      break;
     case 'fast':
-      clahe = 0.18;
+      clahe = 0.16;
       retinex = 0;
-      sharpen = 0.22;
+      sharpen = 0.18;
       denoise = 0;
       break;
     case 'ultrahd':
@@ -688,21 +693,29 @@ export function getModeDehazeDefaults(
     retinex = Math.min(0.45, retinex * 1.18);
   }
 
+  // Respect explicit 0% dehaze: skip all enhancement defaults in Fog mode for strict identity
+  if (fogStrength <= 0 && mode === 'fog') {
+    clahe = 0;
+    retinex = 0;
+    sharpen = 0;
+    denoise = 0;
+  }
+
   return {
     strength: quality === 'original' ? 0 : fogStrength,
     mode,
     quality,
-    autoWb: true,
+    autoWb: !(fogStrength <= 0 && mode === 'fog'),
     skyProtect: true,
     skinProtect: true,
     claheAmount: clahe,
     retinexAmount: retinex,
-    gammaAdjust: true,
+    gammaAdjust: !(fogStrength <= 0 && mode === 'fog'),
     sharpenAmount: sharpen,
     denoiseAmount: denoise,
     clarityAmount: mode === 'mountain' || mode === 'fog' ? 0.3 : 0.18,
     hdrMode: autoHdr ? 'auto' : 'off',
-    warmthProtect,
+    warmthProtect: warmthProtect || mode === 'cinematic',
   };
 }
 
@@ -721,7 +734,6 @@ export async function processDehazeImageData(
   const outBytes = new Uint8ClampedArray(input.data);
   const notes: string[] = [];
 
-  // Downsample quick analysis copy for fast global statistics
   const analysisW = Math.min(width, 240);
   const analysisH = Math.max(16, Math.round((height / width) * analysisW));
   const analysisRgba = new Uint8ClampedArray(analysisW * analysisH * 4);
@@ -739,13 +751,28 @@ export async function processDehazeImageData(
   }
   const { metrics: before } = analyzeSceneImageData(new ImageData(analysisRgba, analysisW, analysisH));
 
-  if (params.quality === 'original') {
+  // Strict identity guarantee for Original quality OR explicit 0% manual fog removal with no HDR/tone overrides
+  const isStrictBypass =
+    params.quality === 'original' ||
+    (params.strength <= 0 &&
+      params.claheAmount <= 0 &&
+      params.retinexAmount <= 0 &&
+      params.sharpenAmount <= 0 &&
+      params.denoiseAmount <= 0 &&
+      params.hdrMode === 'off' &&
+      !params.autoWb &&
+      !params.gammaAdjust &&
+      params.mode !== 'cinematic');
+
+  if (isStrictBypass) {
     return {
       output: new ImageData(outBytes, width, height),
       report: {
         engineUsed: 'Original',
         fogScoreBefore: before.fogScore,
         fogScoreAfter: before.fogScore,
+        fogLabelBefore: before.fogLevel,
+        fogConfidence: before.fogConfidence,
         sharpnessScore: before.sharpnessScore,
         contrastBefore: before.contrastStd,
         contrastAfter: before.contrastStd,
@@ -755,7 +782,7 @@ export async function processDehazeImageData(
         processingMs: Math.round(performance.now() - startMs),
         usedWasm: false,
         usedWebGpu: false,
-        notes: ['Saved original camera output without modification.'],
+        notes: ['Returned unmodified original pixels.'],
       },
     };
   }
@@ -765,15 +792,16 @@ export async function processDehazeImageData(
   const engines: string[] = [];
   const normStrength = clamp01(params.strength / 100);
 
-  // Adaptive strength weighting based on actual fog statistics (never over-dehaze clear photos)
+  // In Auto mode, respect genuine fog confidence so clear indoor rooms are NOT over-dehazed!
   const adaptiveScale =
     params.mode === 'auto'
-      ? Math.max(0.28, Math.min(1.0, before.fogScore * 1.45))
+      ? before.fogLevel === 'clear' || before.fogLevel === 'uncertain'
+        ? 0
+        : Math.max(0.35, Math.min(1.0, before.fogScore * 1.45 * before.fogConfidence))
       : 1.0;
   const effectiveStrength = normStrength * adaptiveScale;
 
-  if (effectiveStrength > 0.02) {
-    // Compute Dark Channel + Guided Filter on downsampled guidance grid (preserves 100% output resolution!)
+  if (effectiveStrength > 0.005) {
     const maxGuideDim = params.quality === 'ultra' ? 640 : params.quality === 'balanced' ? 420 : 280;
     const guideScale = Math.min(1, maxGuideDim / Math.max(width, height));
     const gw = Math.max(16, Math.round(width * guideScale));
@@ -788,7 +816,6 @@ export async function processDehazeImageData(
     const dcEroded = fastMinFilter(dcRaw, gw, gh, patchRadius);
     const airlight = estimateAtmosphericLight(guide.r, guide.g, guide.b, dcEroded, gw, gh);
 
-    // Normalized channel min for transmission map
     const normMin = new Float32Array(gw * gh);
     for (let i = 0; i < gw * gh; i++) {
       normMin[i] = Math.min(
@@ -798,8 +825,8 @@ export async function processDehazeImageData(
     }
     const normMinEroded = fastMinFilter(normMin, gw, gh, patchRadius);
 
-    // Transmission estimate with bright sky/cloud/snow protection
-    const omega = clamp01(0.55 + effectiveStrength * 0.36);
+    // Progressive omega & t0 floor so slider adjustments produce unmistakable, smooth pixel change
+    const omega = clamp01(0.50 + effectiveStrength * 0.44);
     const coarseT = new Float32Array(gw * gh);
     for (let i = 0; i < gw * gh; i++) {
       let t = 1 - omega * normMinEroded[i];
@@ -810,21 +837,20 @@ export async function processDehazeImageData(
         const sat = mx > 0.001 ? (mx - mn) / mx : 0;
         const y = (i / gw) | 0;
         const upperBias = smoothstep(0.68, 0.08, y / gh);
-        const skyW = smoothstep(0.70, 0.94, l) * (1 - smoothstep(0.10, 0.30, sat)) * (0.4 + 0.6 * upperBias);
-        t = Math.max(t, t + (0.88 - t) * skyW * 0.85);
+        const skyW = smoothstep(0.72, 0.95, l) * (1 - smoothstep(0.10, 0.28, sat)) * (0.4 + 0.6 * upperBias);
+        t = Math.max(t, t + (0.90 - t) * skyW * 0.85);
       }
-      coarseT[i] = clamp01(Math.max(0.18, t));
+      coarseT[i] = clamp01(Math.max(0.15, t));
     }
 
-    // Guided filter refinement eliminates ridge halos
     const refinedT =
       params.quality === 'instant'
         ? coarseT
-        : guidedFilter(guide.lum, coarseT, gw, gh, Math.max(4, patchRadius * 3), 0.0028);
+        : guidedFilter(guide.lum, coarseT, gw, gh, Math.max(4, patchRadius * 3), 0.0024);
     const fullT = upsampleBilinear(refinedT, gw, gh, width, height);
 
-    const t0 = Math.max(0.18, 0.34 - effectiveStrength * 0.14);
-    const shadowFloor = params.mode === 'portrait' ? 0.25 : 0.10;
+    const t0 = Math.max(0.15, 0.34 - effectiveStrength * 0.19);
+    const shadowFloor = params.mode === 'portrait' ? 0.25 : 0.08;
 
     let recoveredByGpu = false;
     if (options?.enableWebGpu && n >= 262144) {
@@ -866,7 +892,7 @@ export async function processDehazeImageData(
     );
   }
 
-  // Adaptive white balance (skip aggressive shift on warm sunset/sunrise or portrait)
+  // Adaptive white balance (skip aggressive shift on warm sunset/sunrise, cinematic, or portrait)
   if (params.autoWb && params.quality !== 'instant') {
     applyAdaptiveWhiteBalance(outBytes, params.warmthProtect);
   }
@@ -879,23 +905,38 @@ export async function processDehazeImageData(
     if (singleDrc) notes.push('Applied single-frame dynamic range optimization.');
   }
 
-  // Luminance-only CLAHE (skipped for Portrait/Original to keep skin silky)
-  if (params.claheAmount > 0.04 && (effectiveStrength > 0.05 || params.mode === 'mountain' || params.mode === 'forest')) {
+  // Distinct filmic tone curve for Cinematic mode
+  if (params.mode === 'cinematic') {
+    for (let i = 0; i < outBytes.length; i += 4) {
+      for (let c = 0; c < 3; c++) {
+        const s = outBytes[i + c] / 255;
+        const curve = s * s * (3 - 2 * s);
+        let v = s + (curve - s) * 0.42;
+        if (c === 0) v += 0.012;
+        else if (c === 2) v -= 0.010;
+        outBytes[i + c] = clamp255(Math.round(clamp01(v) * 255));
+      }
+    }
+    engines.push('Filmic');
+  }
+
+  // Luminance-only CLAHE (disabled in strict clear auto scenes or 0% Fog mode)
+  if (params.claheAmount > 0.04 && (effectiveStrength > 0.02 || params.mode === 'mountain' || params.mode === 'forest')) {
     const claheWeight =
-      params.claheAmount * (0.45 + 0.55 * Math.max(effectiveStrength, before.fogScore));
+      params.claheAmount * (0.42 + 0.58 * Math.max(effectiveStrength, before.fogScore));
     applyClaheLuminance(outBytes, width, height, Math.min(0.65, claheWeight));
     engines.push('CLAHE');
   }
 
   // Multi-scale Retinex local contrast (Balanced & Ultra)
-  if (params.retinexAmount > 0.04 && params.quality !== 'instant') {
-    applyMultiscaleRetinex(outBytes, width, height, params.retinexAmount * (0.4 + 0.6 * effectiveStrength));
+  if (params.retinexAmount > 0.04 && params.quality !== 'instant' && effectiveStrength > 0.02) {
+    applyMultiscaleRetinex(outBytes, width, height, params.retinexAmount * (0.45 + 0.55 * effectiveStrength));
     engines.push('MSR');
   }
 
   // Subtle saturation recovery (only when haze suppressed natural colors)
-  if (effectiveStrength > 0.1 && before.meanSaturation < 0.38) {
-    const satBoost = Math.min(0.26, effectiveStrength * 0.22 * (1 - before.meanSaturation));
+  if (effectiveStrength > 0.08 && before.meanSaturation < 0.38) {
+    const satBoost = Math.min(0.28, effectiveStrength * 0.24 * (1 - before.meanSaturation));
     for (let i = 0; i < outBytes.length; i += 4) {
       const r = outBytes[i];
       const g = outBytes[i + 1];
@@ -913,7 +954,11 @@ export async function processDehazeImageData(
 
   // Noise reduction before sharpening so grain is never amplified
   const adaptiveDenoise = Math.min(0.85, params.denoiseAmount + before.noiseEstimate * 0.55);
-  if (params.quality !== 'instant' && adaptiveDenoise > 0.18 && (before.noiseEstimate > 0.08 || params.mode === 'night')) {
+  if (
+    params.quality !== 'instant' &&
+    adaptiveDenoise > 0.18 &&
+    (before.noiseEstimate > 0.08 || params.mode === 'night')
+  ) {
     applyNoiseReduction(outBytes, width, height, adaptiveDenoise * 0.55);
     engines.push('Denoise');
   }
@@ -941,9 +986,11 @@ export async function processDehazeImageData(
   return {
     output: new ImageData(outBytes, width, height),
     report: {
-      engineUsed: engines.length > 0 ? engines.join('+') : 'Balanced',
+      engineUsed: engines.length > 0 ? engines.join('+') : 'Natural',
       fogScoreBefore: before.fogScore,
       fogScoreAfter: after.fogScore,
+      fogLabelBefore: before.fogLevel,
+      fogConfidence: before.fogConfidence,
       sharpnessScore: after.sharpnessScore,
       contrastBefore: before.contrastStd,
       contrastAfter: after.contrastStd,

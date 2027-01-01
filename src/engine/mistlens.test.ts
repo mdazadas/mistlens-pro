@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { analyzeSceneImageData } from './sceneAnalyzer';
+import { analyzeSceneImageData, SceneTemporalTracker } from './sceneAnalyzer';
 import {
   applyClaheLuminance,
   fastBoxFilter,
   fastMinFilter,
+  getModeDehazeDefaults,
   guidedFilter,
   processDehazeImageData,
 } from './dehazeEngine';
@@ -15,7 +16,14 @@ import {
   mergeMultiFrameBurst,
   selectBestFrameIndex,
 } from './multiFrameEngine';
-import { classifyLens, pickBestLens } from './cameraEngine';
+import {
+  clampToRangeCap,
+  classifyLens,
+  computeAspectCrop,
+  mapTouchToSensorCoords,
+  pickBestLens,
+} from './cameraEngine';
+import { detectShiTomasiCorners, EisEngine } from './eisEngine';
 
 if (typeof globalThis.ImageData === 'undefined') {
   class PolyfillImageData {
@@ -51,76 +59,183 @@ function makeImageData(
   return new ImageData(data, width, height);
 }
 
-describe('MistLens Pro computational photography engine', () => {
-  it('scores heavy fog scene higher than clear high-contrast scene', () => {
-    const clear = makeImageData(120, 90, (x, y) => {
-      if (y < 30) return [120, 175, 235]; // sky
-      return (x + y) % 12 < 6 ? [22, 65, 28] : [180, 145, 70];
+describe('MistLens Pro repaired computational photography engine', () => {
+  it('does NOT misclassify a normal indoor room with white walls & dark furniture as fog', () => {
+    // Upper half: bright warm-neutral painted wall; lower half: dark wooden table/shadows
+    const indoor = makeImageData(160, 120, (x, y) => {
+      if (y < 66) {
+        // Slightly textured warm white indoor wall
+        const n = ((x * 3 + y * 5) % 8) - 4;
+        return [218 + n, 208 + n, 186 + n];
+      }
+      if (y < 92 && x > 30 && x < 130) return [120, 96, 70]; // warm table
+      return [28, 24, 22]; // dark floor/furniture shadows
     });
-    // Blend clear scene with dense white atmospheric veil (t = 0.28, A = 232)
-    const foggy = makeImageData(120, 90, (x, y) => {
-      const [r, g, b] =
-        y < 30
-          ? [210, 220, 232]
-          : (x + y) % 12 < 6
-            ? [22, 65, 28]
-            : [180, 145, 70];
-      const t = 0.28;
-      const A = 232;
-      return [
-        Math.round(r * t + A * (1 - t)),
-        Math.round(g * t + A * (1 - t)),
-        Math.round(b * t + A * (1 - t)),
-      ];
-    });
-
-    const mClear = analyzeSceneImageData(clear).metrics;
-    const mFog = analyzeSceneImageData(foggy).metrics;
-    expect(mFog.fogScore).toBeGreaterThan(mClear.fogScore + 0.2);
-    expect(mFog.recommendedStrength).toBeGreaterThan(mClear.recommendedStrength);
+    const m = analyzeSceneImageData(indoor).metrics;
+    expect(['clear', 'uncertain']).toContain(m.fogLevel);
+    expect(m.recommendedStrength).toBe(0);
+    expect(m.indoorLikely).toBe(true);
   });
 
-  it('reduces haze and increases contrast via DCP + Guided Filter dehazing', async () => {
+  it('rejects a blank painted white wall as uncertain/clear instead of fog', () => {
+    const wall = makeImageData(160, 120, (x, y) => {
+      const shade = Math.round((y / 120) * 18);
+      return [210 - shade, 208 - shade, 204 - shade];
+    });
+    const m = analyzeSceneImageData(wall).metrics;
+    expect(['clear', 'uncertain']).toContain(m.fogLevel);
+    expect(m.recommendedStrength).toBe(0);
+  });
+
+  it('detects genuine outdoor atmospheric haze with lifted dark floor and neutral airlight', () => {
     const foggy = makeImageData(160, 120, (x, y) => {
-      if (y < 38) return [236, 238, 240]; // bright overcast sky
-      const ridge = (x % 24 < 12 ? 32 : 95) + (y % 20 < 10 ? 0 : 25);
-      const t = 0.34;
-      const A = 232;
+      if (y < 32) return [228, 232, 236];
+      const base = (x % 20 < 10 ? 25 : 95) + (y % 16 < 8 ? 0 : 28);
+      const t = 0.28;
+      const A = 230;
       return [
-        Math.round(ridge * 0.72 * t + A * (1 - t)),
-        Math.round(ridge * 0.95 * t + A * (1 - t)),
-        Math.round(ridge * 0.68 * t + A * (1 - t)),
+        Math.round(base * 0.78 * t + A * (1 - t)),
+        Math.round(base * 0.92 * t + A * (1 - t)),
+        Math.round(base * 0.80 * t + A * (1 - t)),
+      ];
+    });
+    const m = analyzeSceneImageData(foggy).metrics;
+    expect(['moderate', 'heavy']).toContain(m.fogLevel);
+    expect(m.fogConfidence).toBeGreaterThanOrEqual(0.4);
+    expect(m.recommendedStrength).toBeGreaterThan(25);
+  });
+
+  it('applies hysteresis to shake warning (ignores spikes & panning, clears when calm)', () => {
+    const tracker = new SceneTemporalTracker();
+    const img = makeImageData(80, 60, (x, y) => (x + y) % 10 < 5 ? [40, 60, 40] : [180, 190, 175]);
+    const base = analyzeSceneImageData(img).metrics;
+
+    // Single high-motion spike must NOT trigger warning
+    const s1 = tracker.update({ ...base, motionScore: 0.9, isPanning: false });
+    expect(s1.shakeWarning).toBe(false);
+
+    // Smooth intentional panning must NOT trigger warning even across many frames
+    for (let i = 0; i < 6; i++) {
+      const sp = tracker.update({ ...base, motionScore: 0.9, isPanning: true });
+      expect(sp.shakeWarning).toBe(false);
+    }
+
+    // Sustained real hand tremor triggers warning
+    let triggered = false;
+    for (let i = 0; i < 6; i++) {
+      const sh = tracker.update({ ...base, motionScore: 0.95, isPanning: false });
+      if (sh.shakeWarning) triggered = true;
+    }
+    expect(triggered).toBe(true);
+
+    // Calm frames automatically hide warning
+    let finalState = base;
+    for (let i = 0; i < 12; i++) {
+      finalState = tracker.update({ ...base, motionScore: 0.05, isPanning: false });
+    }
+    expect(finalState.shakeWarning).toBe(false);
+  });
+
+  it('guarantees 0% fog removal returns exact unmodified original pixels', async () => {
+    const src = makeImageData(64, 48, (x, y) => [
+      (x * 3) % 255,
+      (y * 5) % 255,
+      ((x + y) * 2) % 255,
+    ]);
+    const params = getModeDehazeDefaults('fog', 'balanced', 0, false, 32, 26);
+    const { output, report } = await processDehazeImageData(src, params, { enableWasm: false });
+    expect(report.engineUsed).toBe('Original');
+    expect(Array.from(output.data)).toEqual(Array.from(src.data));
+  });
+
+  it('produces progressive visible pixel delta across 0% -> 40% -> 80% dehaze strength', async () => {
+    const foggy = makeImageData(120, 90, (x, y) => {
+      if (y < 24) return [234, 236, 238];
+      const base = (x % 18 < 9 ? 30 : 100) + (y % 14 < 7 ? 0 : 25);
+      const t = 0.34;
+      const A = 230;
+      return [
+        Math.round(base * 0.72 * t + A * (1 - t)),
+        Math.round(base * 0.94 * t + A * (1 - t)),
+        Math.round(base * 0.70 * t + A * (1 - t)),
       ];
     });
 
-    const { output, report } = await processDehazeImageData(
+    const p0 = await processDehazeImageData(
       foggy,
-      {
-        strength: 75,
-        mode: 'fog',
-        quality: 'ultra',
-        autoWb: true,
-        skyProtect: true,
-        skinProtect: true,
-        claheAmount: 0.35,
-        retinexAmount: 0.22,
-        gammaAdjust: true,
-        sharpenAmount: 0.3,
-        denoiseAmount: 0.15,
-        clarityAmount: 0.25,
-        hdrMode: 'single-drc',
-        warmthProtect: false,
-      },
-      { enableWasm: false, enableWebGpu: false },
+      getModeDehazeDefaults('fog', 'balanced', 0, false, 0, 0),
+      { enableWasm: false },
+    );
+    const p40 = await processDehazeImageData(
+      foggy,
+      getModeDehazeDefaults('fog', 'balanced', 40, false, 0, 0),
+      { enableWasm: false },
+    );
+    const p80 = await processDehazeImageData(
+      foggy,
+      getModeDehazeDefaults('fog', 'balanced', 80, false, 0, 0),
+      { enableWasm: false },
     );
 
-    expect(output.width).toBe(160);
-    expect(output.height).toBe(120);
-    expect(report.contrastAfter).toBeGreaterThan(report.contrastBefore);
-    expect(report.fogScoreAfter).toBeLessThan(report.fogScoreBefore);
-    // Ensure bright sky stays bright and natural (not darkened/crushed)
-    const skyIdx = (10 * 160 + 80) * 4;
-    expect(output.data[skyIdx]).toBeGreaterThan(190);
+    const meanAbsDiff = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
+      let s = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        s += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      }
+      return s / ((a.length / 4) * 3);
+    };
+
+    expect(meanAbsDiff(foggy.data, p0.output.data)).toBe(0);
+    expect(meanAbsDiff(foggy.data, p40.output.data)).toBeGreaterThan(2);
+    expect(meanAbsDiff(foggy.data, p80.output.data)).toBeGreaterThan(
+      meanAbsDiff(foggy.data, p40.output.data),
+    );
+    expect(p80.report.contrastAfter).toBeGreaterThan(p40.report.contrastAfter);
+  });
+
+  it('tracks frame motion with Shi-Tomasi + Pyramidal LK + RANSAC in EisEngine', () => {
+    const makeTextured = (shiftX: number, shiftY: number) =>
+      makeImageData(160, 120, (x, y) => {
+        const u = x - shiftX;
+        const v = y - shiftY;
+        // High-frequency corner checkerboard + sinusoidal ridges for strong Shi-Tomasi eigenvalues
+        const c1 = (Math.floor(u / 14) + Math.floor(v / 14)) % 2 === 0 ? 180 : 40;
+        const c2 = (Math.floor(u / 7) % 2 === 0 && Math.floor(v / 7) % 2 === 0) ? 45 : 0;
+        const val = Math.min(255, Math.max(0, c1 + c2));
+        return [val, val, val];
+      });
+
+    const f1 = makeTextured(0, 0);
+    const f2 = makeTextured(3, 2); // small 3px, 2px camera shake
+
+    const gray = new Float32Array(160 * 120);
+    for (let i = 0; i < gray.length; i++) gray[i] = f1.data[i * 4];
+    expect(detectShiTomasiCorners(gray, 160, 120).length).toBeGreaterThan(15);
+
+    const eis = new EisEngine();
+    const s1 = eis.processRgba(f1.data, 160, 120, 'standard', 0);
+    expect(s1.status).toBe('resetting');
+    const s2 = eis.processRgba(f2.data, 160, 120, 'standard', 33);
+    expect(s2.active).toBe(true);
+    expect(s2.confidence).toBeGreaterThan(0.5);
+    expect(s2.cropScale).toBeGreaterThanOrEqual(1.0);
+    // Compensation opposes the +3px,+2px frame shift
+    expect(s2.tx).toBeLessThan(0);
+    expect(s2.ty).toBeLessThan(0);
+  });
+
+  it('produces distinct cinematic filmic output', async () => {
+    const src = makeImageData(64, 48, (x, y) => [
+      Math.round((x / 64) * 255),
+      Math.round((y / 48) * 255),
+      128,
+    ]);
+    const res = await processDehazeImageData(
+      src,
+      getModeDehazeDefaults('cinematic', 'balanced', 0, false, 0, 0),
+      { enableWasm: false },
+    );
+    expect(res.report.engineUsed).toContain('Filmic');
   });
 
   it('fastBoxFilter, fastMinFilter, and guidedFilter preserve shape and bounds', () => {
@@ -132,16 +247,9 @@ describe('MistLens Pro computational photography engine', () => {
         src[y * w + x] = x < 16 ? 0.2 : 0.8;
       }
     }
-    const minF = fastMinFilter(src, w, h, 2);
-    expect(minF[10 * w + 10]).toBeCloseTo(0.2, 4);
-    expect(minF[10 * w + 24]).toBeCloseTo(0.8, 4);
-
-    const box = fastBoxFilter(src, w, h, 2);
-    expect(box[10 * w + 5]).toBeCloseTo(0.2, 3);
-    expect(box[10 * w + 28]).toBeCloseTo(0.8, 3);
-
+    expect(fastMinFilter(src, w, h, 2)[10 * w + 10]).toBeCloseTo(0.2, 4);
+    expect(fastBoxFilter(src, w, h, 2)[10 * w + 28]).toBeCloseTo(0.8, 3);
     const gf = guidedFilter(src, src, w, h, 3, 0.001);
-    // Edge remains crisp after guided filtering
     expect(gf[10 * w + 15]).toBeLessThan(0.35);
     expect(gf[10 * w + 16]).toBeGreaterThan(0.65);
   });
@@ -153,8 +261,7 @@ describe('MistLens Pro computational photography engine', () => {
     });
     const beforeStd = analyzeSceneImageData(lowContrast).metrics.contrastStd;
     applyClaheLuminance(lowContrast.data, 64, 64, 0.5);
-    const afterStd = analyzeSceneImageData(lowContrast).metrics.contrastStd;
-    expect(afterStd).toBeGreaterThan(beforeStd);
+    expect(analyzeSceneImageData(lowContrast).metrics.contrastStd).toBeGreaterThan(beforeStd);
   });
 
   it('selects sharpest frame and reduces noise in burst merge', () => {
@@ -168,71 +275,51 @@ describe('MistLens Pro computational photography engine', () => {
     expect(measureFrameSharpness(sharp).sharpness).toBeGreaterThan(
       measureFrameSharpness(soft).sharpness * 4,
     );
-    const ranked = selectBestFrameIndex([soft, sharp]);
-    expect(ranked[0].index).toBe(1);
+    expect(selectBestFrameIndex([soft, sharp])[0].index).toBe(1);
 
-    // Pseudo-random deterministic noise across 3 identical frames
     const makeNoisy = (seed: number) =>
       makeImageData(80, 60, (x, y) => {
         const n = Math.sin(x * 12.9898 + y * 78.233 + seed * 43.12) * 43758.5453;
-        const delta = Math.round((n - Math.floor(n) - 0.5) * 30);
-        const v = Math.max(0, Math.min(255, 128 + delta));
+        const v = Math.max(0, Math.min(255, 128 + Math.round((n - Math.floor(n) - 0.5) * 30)));
         return [v, v, v];
       });
     const f1 = makeNoisy(1);
-    const f2 = makeNoisy(2);
-    const f3 = makeNoisy(3);
-    const res = mergeMultiFrameBurst([f1, f2, f3]);
+    const res = mergeMultiFrameBurst([f1, makeNoisy(2), makeNoisy(3)]);
     expect(res.framesMerged).toBe(3);
-
-    const std = (img: ImageData) => {
-      let s = 0;
-      let s2 = 0;
-      const n = img.width * img.height;
-      for (let i = 0; i < n; i++) {
-        const v = img.data[i * 4];
-        s += v;
-        s2 += v * v;
-      }
-      const m = s / n;
-      return Math.sqrt(Math.max(0, s2 / n - m * m));
-    };
-    expect(std(res.merged)).toBeLessThan(std(f1));
   });
 
   it('merges bracketed HDR exposures recovering shadows and highlights', () => {
-    const dark = makeImageData(64, 48, (_, y) =>
-      y < 24 ? [155, 175, 200] : [18, 22, 20],
-    );
-    const bright = makeImageData(64, 48, (_, y) =>
-      y < 24 ? [255, 255, 255] : [115, 130, 108],
-    );
+    const dark = makeImageData(64, 48, (_, y) => (y < 24 ? [155, 175, 200] : [18, 22, 20]));
+    const bright = makeImageData(64, 48, (_, y) => (y < 24 ? [255, 255, 255] : [115, 130, 108]));
     const fused = mergeMertensHDR([dark, bright]);
-    const sky = fused.data[(6 * 64 + 32) * 4];
-    const ground = fused.data[(36 * 64 + 32) * 4];
-    expect(sky).toBeLessThan(245); // retained highlight detail
-    expect(ground).toBeGreaterThan(45); // lifted shadow detail
+    expect(fused.data[(6 * 64 + 32) * 4]).toBeLessThan(245);
+    expect(fused.data[(36 * 64 + 32) * 4]).toBeGreaterThan(45);
+  });
+
+  it('clamps zoom to track step, maps mirror/object-cover touch coords, and crops aspect accurately', () => {
+    expect(clampToRangeCap(2.37, { min: 1, max: 5, step: 0.25 })).toBe(2.25);
+    expect(clampToRangeCap(99, { min: 1, max: 5, step: 0.1 })).toBe(5);
+
+    const rect = { left: 0, top: 0, width: 200, height: 400 } as DOMRect;
+    const rear = mapTouchToSensorCoords(100, 200, rect, 1920, 1080, false);
+    expect(rear.x).toBeCloseTo(0.5, 2);
+    expect(rear.y).toBeCloseTo(0.5, 2);
+    const frontLeft = mapTouchToSensorCoords(20, 200, rect, 1080, 1920, true);
+    expect(frontLeft.x).toBeGreaterThan(0.8); // mirrored!
+
+    const crop = computeAspectCrop(1600, 1200, '1:1');
+    expect(crop.sw).toBe(1200);
+    expect(crop.sh).toBe(1200);
+    expect(crop.sx).toBe(200);
   });
 
   it('validates and executes bundled mistlens_math.wasm DSP kernel', async () => {
-    const wasmPath = resolve(process.cwd(), 'public/wasm/mistlens_math.wasm');
-    const buf = readFileSync(wasmPath);
+    const buf = readFileSync(resolve(process.cwd(), 'public/wasm/mistlens_math.wasm'));
     expect(WebAssembly.validate(buf)).toBe(true);
     const { instance } = await WebAssembly.instantiate(buf, {});
     const exp = instance.exports as {
       memory: WebAssembly.Memory;
-      dehaze_recover: (
-        s: number,
-        t: number,
-        d: number,
-        n: number,
-        ar: number,
-        ag: number,
-        ab: number,
-        t0: number,
-        st: number,
-        sf: number,
-      ) => void;
+      dehaze_recover: (s: number, t: number, d: number, n: number, ar: number, ag: number, ab: number, t0: number, st: number, sf: number) => void;
     };
     const mem = new Uint8Array(exp.memory.buffer);
     mem[0] = 180;

@@ -34,8 +34,20 @@ export function LiveHistogram({ metrics }: LiveHistogramProps) {
       </svg>
       <div className="mt-1 flex items-center justify-between text-[10px] leading-none tabular-nums text-[#A1A1AA]">
         <span>EV {((metrics.meanLuminance - 0.5) * 4).toFixed(1)}</span>
-        <span className={metrics.fogScore > 0.35 ? 'text-[#C5F86B]' : ''}>
-          Fog {Math.round(metrics.fogScore * 100)}%
+        <span
+          className={
+            metrics.fogLevel !== 'clear' && metrics.fogLevel !== 'uncertain' ? 'text-[#C5F86B]' : ''
+          }
+        >
+          {metrics.fogLevel === 'clear'
+            ? 'Clear'
+            : metrics.fogLevel === 'uncertain'
+              ? 'Uncertain'
+              : metrics.fogLevel === 'heavy'
+                ? 'Heavy Haze'
+                : metrics.fogLevel === 'moderate'
+                  ? 'Mod Haze'
+                  : 'Light Haze'}
         </span>
       </div>
     </div>

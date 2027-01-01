@@ -1,4 +1,4 @@
-import type { CameraMode, FogPreset, Language, ProcessingQuality } from '../types';
+import type { CameraMode, FogClassification, FogPreset, Language, ProcessingQuality, StabilizationMode } from '../types';
 
 export interface Translations {
   appName: string;
@@ -31,7 +31,7 @@ export interface Translations {
   light: string;
   moderate: string;
   heavy: string;
-  extreme: string;
+  uncertain: string;
   offlineReady: string;
   hdrAuto: string;
   hdrOff: string;
@@ -48,6 +48,9 @@ export interface Translations {
   undo: string;
   redo: string;
   export: string;
+  stabilization: string;
+  stabilizationModes: Record<StabilizationMode, string>;
+  fogLabels: Record<FogClassification, string>;
   modes: Record<CameraMode, string>;
   fogPresets: Record<FogPreset, string>;
   qualities: Record<ProcessingQuality, string>;
@@ -79,20 +82,20 @@ const en: Translations = {
   cameraUnavailable: 'Camera Unavailable',
   permissionTitle: 'Camera Access Needed',
   permissionHint:
-    'Allow camera access to capture full-resolution dehazed photos offline. No data ever leaves your device.',
-  fogLevel: 'Fog',
+    'Allow camera access to capture full-resolution photos offline. No data ever leaves your device.',
+  fogLevel: 'Haze',
   clear: 'Clear',
-  light: 'Light',
-  moderate: 'Medium',
-  heavy: 'Heavy',
-  extreme: 'Extreme',
+  light: 'Light Haze',
+  moderate: 'Moderate Haze',
+  heavy: 'Heavy Haze',
+  uncertain: 'Uncertain',
   offlineReady: 'Offline',
   hdrAuto: 'HDR',
   hdrOff: 'HDR Off',
   singleDrc: 'Single DRC',
   bracketedHdr: 'HDR+',
   noPhotos: 'No photos yet',
-  emptyHint: 'Capture a shot or import from your device to test full-resolution fog removal.',
+  emptyHint: 'Capture a shot or import from your device to test full-resolution dehazing.',
   allPhotos: 'All',
   originals: 'Originals',
   favorites: 'Favorites',
@@ -102,6 +105,19 @@ const en: Translations = {
   undo: 'Undo',
   redo: 'Redo',
   export: 'Export',
+  stabilization: 'Stabilization',
+  stabilizationModes: {
+    off: 'Off',
+    standard: 'Standard',
+    strong: 'Strong',
+  },
+  fogLabels: {
+    clear: 'Clear',
+    light: 'Light Haze',
+    moderate: 'Moderate Haze',
+    heavy: 'Heavy Haze',
+    uncertain: 'Uncertain',
+  },
   modes: {
     auto: 'AUTO',
     fog: 'FOG',
@@ -110,6 +126,7 @@ const en: Translations = {
     sunrise: 'SUNRISE',
     night: 'NIGHT',
     portrait: 'PORTRAIT',
+    cinematic: 'CINEMATIC',
     ultrahd: 'ULTRA HD',
     pro: 'PRO',
     fast: 'FAST',
@@ -157,13 +174,13 @@ const hi: Translations = {
   cameraUnavailable: 'कैमरा उपलब्ध नहीं',
   permissionTitle: 'कैमरा अनुमति आवश्यक है',
   permissionHint:
-    'बिना इंटरनेट कोहरा-मुक्त फोटो लेने के लिए कैमरा अनुमति दें। आपकी सभी फोटो केवल आपके डिवाइस में रहेंगी।',
-  fogLevel: 'कोहरा',
+    'बिना इंटरनेट फोटो लेने के लिए कैमरा अनुमति दें। आपकी सभी फोटो केवल आपके डिवाइस में रहेंगी।',
+  fogLevel: 'धुंध',
   clear: 'साफ़',
-  light: 'हल्का',
-  moderate: 'मध्यम',
-  heavy: 'घना',
-  extreme: 'अत्यधिक',
+  light: 'हल्की धुंध',
+  moderate: 'मध्यम धुंध',
+  heavy: 'घना कोहरा',
+  uncertain: 'अनिश्चित',
   offlineReady: 'ऑफ़लाइन',
   hdrAuto: 'HDR',
   hdrOff: 'HDR बंद',
@@ -180,6 +197,19 @@ const hi: Translations = {
   undo: 'पूर्ववत',
   redo: 'दोहराएँ',
   export: 'एक्सपोर्ट',
+  stabilization: 'स्टेबिलाइज़ेशन',
+  stabilizationModes: {
+    off: 'बंद',
+    standard: 'मानक',
+    strong: 'मज़बूत',
+  },
+  fogLabels: {
+    clear: 'साफ़',
+    light: 'हल्की धुंध',
+    moderate: 'मध्यम धुंध',
+    heavy: 'घना कोहरा',
+    uncertain: 'अनिश्चित',
+  },
   modes: {
     auto: 'ऑटो',
     fog: 'कोहरा',
@@ -188,6 +218,7 @@ const hi: Translations = {
     sunrise: 'सूर्योदय',
     night: 'रात',
     portrait: 'पोर्ट्रेट',
+    cinematic: 'सिनेमैटिक',
     ultrahd: 'अल्ट्रा HD',
     pro: 'प्रो',
     fast: 'तेज़',

@@ -83,10 +83,16 @@ export function ProControlsSheet({
         </button>
       </div>
 
-      {/* Live scene diagnostics (concise numerical strip) */}
+      {/* Live scene diagnostics (honest labels, no invented percentages) */}
       <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 border-b border-white/10 pb-2.5 text-[11px] tabular-nums text-[#A1A1AA]">
         <span>
-          {t.fogLevel}: <strong className="text-[#C5F86B]">{Math.round(metrics.fogScore * 100)}%</strong>
+          {t.fogLevel}:{' '}
+          <strong className={metrics.fogLevel !== 'clear' && metrics.fogLevel !== 'uncertain' ? 'text-[#C5F86B]' : 'text-white'}>
+            {t.fogLabels[metrics.fogLevel]}
+          </strong>
+        </span>
+        <span>
+          Conf: <strong className="text-white">{Math.round(metrics.fogConfidence * 100)}%</strong>
         </span>
         <span>
           Sharpness: <strong className="text-white">{metrics.sharpnessScore}</strong>
@@ -102,7 +108,10 @@ export function ProControlsSheet({
         </span>
         {capabilities.maxStreamWidth > 0 && (
           <span>
-            Sensor: <strong className="text-white">{capabilities.maxStreamWidth}×{capabilities.maxStreamHeight}</strong>
+            Preview:{' '}
+            <strong className="text-white">
+              {capabilities.maxStreamWidth}×{capabilities.maxStreamHeight}
+            </strong>
           </span>
         )}
       </div>
@@ -139,6 +148,28 @@ export function ProControlsSheet({
           label="Level"
           onClick={() => onSettingsChange({ horizonLevel: !settings.horizonLevel })}
         />
+      </div>
+
+      {/* Electronic Image Stabilization (EIS) */}
+      <div className="mb-3">
+        <div className="mb-1.5 text-[11px] font-medium text-[#A1A1AA]">{t.stabilization} (EIS)</div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {(['off', 'standard', 'strong'] as const).map((s) => {
+            const active = settings.stabilization === s;
+            return (
+              <button
+                key={s}
+                type="button"
+                onClick={() => onSettingsChange({ stabilization: s })}
+                className={`rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                  active ? 'bg-[#C5F86B] text-black' : 'bg-white/8 text-[#A1A1AA] active:bg-white/15'
+                }`}
+              >
+                {t.stabilizationModes[s]}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Fog preset pills */}
