@@ -32,7 +32,7 @@ export class WasmAccelerator {
     return this.ready && this.exports !== null;
   }
 
-  async init(wasmUrl = '/wasm/mistlens_math.wasm'): Promise<boolean> {
+  async init(wasmUrl = `${import.meta.env.BASE_URL}wasm/mistlens_math.wasm`): Promise<boolean> {
     if (this.ready) return true;
     if (this.initPromise) return this.initPromise;
 
